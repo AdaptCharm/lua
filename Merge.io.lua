@@ -1,4 +1,4 @@
--- Merge.io — Standalone Merged Script (v10.0 — Live Unfrozen Velocity + Merge-Pop Stable Sizing + Multi-Threat Pincer & Latency-Aware Rollout)
+-- Merge.io — Standalone Merged Script (v11.0 — Collision-Break Rollout + Anti-Mouth 2x-Speed Juke + Fixed Pooled Threat Latch)
 -- Replaces Skyline Network Loader + Loader Core + Merge.io.lua
 -- Load via: loadstring(game:HttpGet("https://raw.githubusercontent.com/AdaptCharm/lua/main/Merge.io.lua?t=" .. os.time()))()
 
@@ -6,12 +6,12 @@ local CONFIG = {
 	GAME_ID = 10780713236, -- Merge.io Universe/GameId
 	ENFORCE_GAME_ID = true,
 	UI_LIB_URL = "https://gitlab.com/skyline-network-team/skyline-network/-/raw/main/Skyline%20Network/Skyline%20Network%20UI.luau?ref_type=heads",
-	SCRIPT_VERSION = "10.0",
+	SCRIPT_VERSION = "11.0",
 	LOG_FOLDER = "MergeIO_Logs",
 	LOG_FILE = "MergeIO_Logs/rounds.json",
 	MAX_STORED_ROUNDS = 50,
 	REPLAY_BUFFER_LEN = 40, -- 40 samples @ 0.25s = last 10 seconds before death
-	SERVER_LATENCY_LEAD = 0.22, -- Compensates ~22-26 stud client-server interpolation offset seen in telemetry
+	SERVER_LATENCY_LEAD = 0.18, -- Compensates ~22-26 stud client-server interpolation offset seen in telemetry
 }
 
 if CONFIG.ENFORCE_GAME_ID and game.GameId ~= CONFIG.GAME_ID then
@@ -381,6 +381,8 @@ local isFleeingState = false
 local fleeLockUntil = 0
 local lastFleeDir = nil
 local orbitSign = 0
+local jukeSide = 0
+local jukeUntil = 0
 
 -- Anti-circle & unreachable-target tracking
 local unreachableTargets = setmetatable({}, { __mode = "k" }) -- [part] = expireTime
@@ -771,6 +773,9 @@ local function beginNewRound(me)
 		prevTargetPart = nil,
 		prevTargetWasSnake = false,
 		prevTargetDist = 1e9,
+		prevTargetSz = 0,
+		prevTargetPos = nil,
+		stateSnapshot = nil,
 	}
 end
 
@@ -814,7 +819,7 @@ local function recordRoundTick(me, myStableSz, modeName, wantBoost, escDir, targ
 
 	if modeName == "EMERGENCY" then
 		st.emergencySec = st.emergencySec + dt
-	elseif modeName == "PINCER-EVADE" or modeName == "RING-EVADE" or modeName == "JUKING" then
+	elseif modeName == "JUKE-2X" or modeName == "PINCER-EVADE" or modeName == "RING-EVADE" or modeName == "JUKING" then
 		st.ringEvadeSec = st.ringEvadeSec + dt
 	elseif modeName == "ANTI-CIRCLE" then
 		st.antiCircleSec = st.antiCircleSec + dt
@@ -828,14 +833,43 @@ local function recordRoundTick(me, myStableSz, modeName, wantBoost, escDir, targ
 		st.cruisingSec = st.cruisingSec + dt
 	end
 
-	-- Detect target switches & pooled snake kills (Parent == nil OR teleported to Y < -400 while close!)
+	-- Capture one-time scalar snapshot of genv.MERGE_STATE so we can diagnose speed/boost mechanics
+	if not activeRound.stateSnapshot and type(genv.MERGE_STATE) == "table" then
+		local snap = {}
+		for k, v in pairs(genv.MERGE_STATE) do
+			if type(v) == "number" then
+				snap[tostring(k)] = round2(v)
+			elseif type(v) == "boolean" or type(v) == "string" then
+				snap[tostring(k)] = v
+			end
+		end
+		activeRound.stateSnapshot = snap
+	end
+
+	-- Detect target switches & pooled snake kills (Parent==nil, Y<-400, size reset, or >80 stud respawn jump)
+	local function partWasEatenOrPooled(p, prevSz, prevPos)
+		if not p or not p.Parent then
+			return true
+		end
+		local okP, pos = pcall(function() return p.Position end)
+		if not okP or pos.Y < -400 then
+			return true
+		end
+		if prevSz and prevSz > 1 and p.Size.X < prevSz * 0.72 then
+			return true
+		end
+		if prevPos and (flat(pos - prevPos)).Magnitude > 85 then
+			return true
+		end
+		return false
+	end
+
 	if target ~= activeRound.prevTargetPart then
 		local prevP = activeRound.prevTargetPart
-		if activeRound.prevTargetWasSnake and prevP and activeRound.prevTargetDist < 55 then
-			local killed = (not prevP.Parent) or (pcall(function() return prevP.Position.Y end) and prevP.Position.Y < -400)
-			if killed then
-				st.estimatedKills = st.estimatedKills + 1
-			end
+		local atePrev = prevP and activeRound.prevTargetDist < 55
+			and partWasEatenOrPooled(prevP, activeRound.prevTargetSz, activeRound.prevTargetPos)
+		if activeRound.prevTargetWasSnake and atePrev then
+			st.estimatedKills = st.estimatedKills + 1
 		end
 		if target then
 			if currentTargetIsSnake then
@@ -843,8 +877,7 @@ local function recordRoundTick(me, myStableSz, modeName, wantBoost, escDir, targ
 			else
 				st.cubeLocks = st.cubeLocks + 1
 			end
-			-- Reset anti-circle trail when we successfully eat a cube/snake so loot-pile sweeps never trigger false anti-circle!
-			if prevP and ((not prevP.Parent) or (prevP.Position.Y < -400)) and activeRound.prevTargetDist < 42 then
+			if atePrev then
 				trailBuf = {}
 			end
 		end
@@ -852,6 +885,13 @@ local function recordRoundTick(me, myStableSz, modeName, wantBoost, escDir, targ
 		activeRound.prevTargetWasSnake = currentTargetIsSnake
 	end
 	activeRound.prevTargetDist = targetDist or 1e9
+	if target and target.Parent then
+		activeRound.prevTargetSz = target.Size.X
+		activeRound.prevTargetPos = target.Position
+	else
+		activeRound.prevTargetSz = 0
+		activeRound.prevTargetPos = nil
+	end
 
 	if now - activeRound.lastSampleT < 0.25 then
 		return
@@ -1048,6 +1088,7 @@ local function finalizeAndSaveRound(reason, forceImmediate)
 			maxThreatSpeedObserved = round1(st.maxThreatSpeedObserved),
 			exactValueRatio = round2(lastExactRatio),
 		},
+		stateSnapshot = r.stateSnapshot,
 		deathReplay = replayOut,
 	}
 
@@ -1145,6 +1186,8 @@ local function analyzeSnakes(me, myStableSz)
 		isFleeingState = false
 		lastFleeDir = nil
 		orbitSign = 0
+		jukeSide = 0
+		jukeUntil = 0
 		return {}, {}, {}, false, 1e9, 0
 	end
 
@@ -1215,9 +1258,14 @@ local function analyzeSnakes(me, myStableSz)
 					headEntry.exact = readExactCubeValue(headEntry.part, true)
 				end
 
-				-- Threat Latch: if this snake was a threat within the last 2.0s and we haven't genuinely surpassed it,
-				-- keep it flagged as a threat even through animation ticks!
-				local latch = threatLatchCache[c]
+				-- FIX #3: Key latch on head Part (not recycled Snake model), ONLY refresh from REAL threat size,
+				-- and immediately clear if snake respawned small (< 85% of our size)!
+				local headKey = headEntry.part
+				local latch = threatLatchCache[headKey]
+				if latch and headEntry.sz < mySize * 0.85 then
+					threatLatchCache[headKey] = nil
+					latch = nil
+				end
 				local latchedAsThreat = false
 				if latch and now < latch.untilT then
 					if myExact and latch.threatExact then
@@ -1233,22 +1281,23 @@ local function analyzeSnakes(me, myStableSz)
 
 				for _, seg in ipairs(segs) do
 					local isHead = (seg == headEntry)
-					local isThreatSeg
+					local rawIsThreat
 					if myExact and seg.exact then
-						isThreatSeg = seg.exact >= myExact
+						rawIsThreat = seg.exact >= myExact
 					else
-						-- For threat check, compare against stable size (or raw size if enemy head is equal/bigger)
-						isThreatSeg = (seg.sz >= threatSizeFloor) or (isHead and latchedAsThreat)
+						rawIsThreat = seg.sz >= threatSizeFloor
 					end
+					local isThreatSeg = rawIsThreat or (isHead and latchedAsThreat)
 					seg.isThreat = isThreatSeg
 
 					if isThreatSeg then
 						snakeHasThreat = true
-						if isHead then
-							threatLatchCache[c] = {
-								untilT = now + 2.0,
-								threatSize = math.max(seg.sz, latch and latch.threatSize or 0),
-								threatExact = seg.exact or (latch and latch.threatExact or nil),
+						-- ONLY refresh latch when rawIsThreat is genuinely true (never self-refresh from latchedAsThreat!)
+						if isHead and rawIsThreat then
+							threatLatchCache[headKey] = {
+								untilT = now + 0.85,
+								threatSize = seg.sz,
+								threatExact = seg.exact,
 							}
 						end
 
@@ -1367,6 +1416,8 @@ local function analyzeSnakes(me, myStableSz)
 		isFleeingState = false
 		lastFleeDir = nil
 		orbitSign = 0
+		jukeSide = 0
+		jukeUntil = 0
 		fleeLockUntil = 0
 	elseif rawDanger then
 		isFleeingState = true
@@ -1375,15 +1426,18 @@ local function analyzeSnakes(me, myStableSz)
 		isFleeingState = false
 		lastFleeDir = nil
 		orbitSign = 0
+		jukeSide = 0
+		jukeUntil = 0
 	end
 
 	return threatSnakes, threatHeads, preySnakes, isFleeingState, closestRealGap, activeThreatCount
 end
 
 -- =========================================================
--- FIX #4: MULTI-THREAT PINCER BISECTOR + LATENCY-COMPENSATED 6-STEP ROLLOUT
+-- FIX #1, #2, #4: COLLISION-BREAK ROLLOUT + ANTI-MOUTH GUARDRAIL + 2x-SPEED JUKE
 -- =========================================================
 local function pickBestEscapeDirRollout(me, myStableSz, threatSnakes, threatHeads, arena)
+	local now = os.clock()
 	local w = genv.MERGE_WORLD
 	local mp = me.Position
 	local mpX, mpZ = mp.X, mp.Z
@@ -1395,11 +1449,11 @@ local function pickBestEscapeDirRollout(me, myStableSz, threatSnakes, threatHead
 	local effBaseFlee = fleeRadius + megaScale
 	local latLead = CONFIG.SERVER_LATENCY_LEAD
 
-	-- Use our TRUE live speed (no bogus 62-stud minimum floor!)
 	local simSpeed = math.clamp(mySpeed, 28, 250)
 
-	-- Collect all active nearby threat heads (with 0.22s server latency lead!)
 	local activeHeads = {}
+	local primaryHead = nil
+	local primaryGap = 1e9
 	local awayX, awayZ = 0, 0
 	local closeThreatCount = 0
 	local fasterPursuerClose = false
@@ -1411,24 +1465,34 @@ local function pickBestEscapeDirRollout(me, myStableSz, threatSnakes, threatHead
 			activeHeads[#activeHeads + 1] = {
 				x = srvX,
 				z = srvZ,
+				rawX = th.x,
+				rawZ = th.z,
+				vx = th.vx,
+				vz = th.vz,
 				spd = th.spd,
 				ang = th.spd > 5 and math.atan2(th.vz, th.vx) or math.atan2(mpZ - srvZ, mpX - srvX),
 				half = th.half,
+				gap = th.gap,
+				closing = th.closing,
 			}
 
-			-- Inverse-distance-squared weighted multi-threat repulsion (solves 2v1 pincers cleanly!)
+			if th.gap < primaryGap then
+				primaryGap = th.gap
+				primaryHead = th
+			end
+
 			local dx, dz = mpX - srvX, mpZ - srvZ
 			local d = math.sqrt(dx * dx + dz * dz)
 			if d > 0.1 then
 				local g = math.max(12, d - (myHalf + th.half))
-				local fasterMult = (th.spd > simSpeed * 1.05) and 1.6 or 1.0
+				local fasterMult = (th.spd > simSpeed * 1.08) and 1.65 or 1.0
 				local wt = fasterMult / (g * g)
 				awayX = awayX + (dx / d) * wt
 				awayZ = awayZ + (dz / d) * wt
 				if th.gap < effBaseFlee + 85 then
 					closeThreatCount = closeThreatCount + 1
 				end
-				if th.spd > simSpeed * 1.08 and th.gap < 95 then
+				if th.spd > simSpeed * 1.18 and th.gap < 150 then
 					fasterPursuerClose = true
 				end
 			end
@@ -1451,10 +1515,44 @@ local function pickBestEscapeDirRollout(me, myStableSz, threatSnakes, threatHead
 	local awayUX = awayMag > 1e-9 and (awayX / awayMag) or (arena.openMag > 1 and arena.openUX or 1)
 	local awayUZ = awayMag > 1e-9 and (awayZ / awayMag) or (arena.openMag > 1 and arena.openUZ or 0)
 
-	-- Blend Arena-Ring orbit ONLY proportionally to outer-wall pressure (and NEVER let ring override a 2v1 pincer in mid-arena!)
 	local macroUX, macroUZ = awayUX, awayUZ
 	local isPincer = closeThreatCount >= 2
-	if antiCornerRing and (arena.outerWallPressure > 0.15 or (not isPincer and arena.minWall < 260)) then
+
+	-- Dedicated 2x-speed perpendicular juke (stops running straight away from 95-105 studs/s pursuers!)
+	if fasterPursuerClose and (not isPincer) and primaryHead and primaryHead.spd > 15 then
+		local kUX, kUZ = primaryHead.vx / primaryHead.spd, primaryHead.vz / primaryHead.spd
+		local kmX, kmZ = mpX - primaryHead.x, mpZ - primaryHead.z
+		local latOff = kUX * kmZ - kUZ * kmX
+		local lx, lz = -kUZ, kUX
+		local rxP, rzP = kUZ, -kUX
+
+		-- Commit cleanly to one perpendicular side for 0.45s so we never chatter left/right!
+		if jukeSide == 0 or now >= jukeUntil then
+			if math.abs(latOff) > 12 then
+				jukeSide = latOff > 0 and 1 or -1
+			else
+				local toCX, toCZ = arena.cx - mpX, arena.cz - mpZ
+				jukeSide = (lx * toCX + lz * toCZ) >= (rxP * toCX + rzP * toCZ) and 1 or -1
+			end
+			jukeUntil = now + 0.45
+		end
+
+		local px, pz = jukeSide == 1 and lx or rxP, jukeSide == 1 and lz or rzP
+		local jx, jz
+		if primaryHead.gap <= 85 then
+			-- Sharp 105-110 deg cut sideways/slightly back past killer's nose (never straight into mouth!)
+			jx = px * 0.94 - kUX * 0.34
+			jz = pz * 0.94 - kUZ * 0.34
+		else
+			-- Wide 60-75 deg arc away + sideways to force killer to curve early
+			jx = awayUX * 0.45 + px * 0.89
+			jz = awayUZ * 0.45 + pz * 0.89
+		end
+		local jm = math.sqrt(jx * jx + jz * jz)
+		if jm > 0.01 then
+			macroUX, macroUZ = jx / jm, jz / jm
+		end
+	elseif antiCornerRing and (arena.outerWallPressure > 0.15 or (not isPincer and arena.minWall < 260)) then
 		local rxC, rzC = mpX - arena.cx, mpZ - arena.cz
 		local rLen = math.sqrt(rxC * rxC + rzC * rzC)
 		local rOpt = math.min(arena.hx, arena.hz) * 0.54
@@ -1489,7 +1587,6 @@ local function pickBestEscapeDirRollout(me, myStableSz, threatSnakes, threatHead
 			local ringM = math.sqrt(ringX * ringX + ringZ * ringZ)
 			if ringM > 0.01 then
 				ringX, ringZ = ringX / ringM, ringZ / ringM
-				-- Smooth blend: 0% ring in dead-center 2v1 pincers, up to 85% ring near outer walls/corners!
 				local ringBlend = isPincer and math.clamp(arena.outerWallPressure * 0.75, 0, 0.75) or math.clamp(0.35 + arena.outerWallPressure * 0.55, 0.35, 0.90)
 				local bx = awayUX * (1 - ringBlend) + ringX * ringBlend
 				local bz = awayUZ * (1 - ringBlend) + ringZ * ringBlend
@@ -1502,18 +1599,18 @@ local function pickBestEscapeDirRollout(me, myStableSz, threatSnakes, threatHead
 	end
 
 	local myAng = currentHeading and math.atan2(currentHeading.Z, currentHeading.X) or math.atan2(macroUZ, macroUX)
-	local myTurnRate = math.clamp(3.65 - math.max(0, mySize - 6.0) * 0.08, 2.55, 3.65)
-	local threatTurnRate = 2.75
-	-- Latency-calibrated safe gate: both Round 1 & Round 2 deaths happened at visual gap 26.1 -> gate at 36+ studs!
-	local safeGapGate = 36 + math.max(0, mySize - 6.5) * 1.1
+	-- Calibrated to actual Merge.io turn rates measured in rounds_2.json (7.7-11.9 rad/s)!
+	local myTurnRate = math.clamp(8.2 - math.max(0, mySize - 6.0) * 0.14, 5.5, 8.2)
+	local threatTurnRate = 5.5
+	local safeGapGate = (fasterPursuerClose and 24 or 34) + math.max(0, mySize - 6.5) * 1.0
 
 	local safeBestScore = -1e18
 	local safeBestDir = nil
 	local fbBestScore = -1e18
 	local fbBestDir = lastFleeDir or currentHeading or RAYS_24[1]
 
-	local macroWeight = fasterPursuerClose and 820 or (isPincer and 1450 or 1850)
-	local overshootWeight = fasterPursuerClose and 1450 or 780
+	local macroWeight = fasterPursuerClose and 1550 or (isPincer and 1450 or 1800)
+	local overshootWeight = fasterPursuerClose and 1150 or 760
 
 	for i = 1, 24 do
 		local ray = RAYS_24[i]
@@ -1522,6 +1619,8 @@ local function pickBestEscapeDirRollout(me, myStableSz, threatSnakes, threatHead
 
 		local sx, sz, ca = mpX, mpZ, myAng
 		local hitWall = false
+		local hitThreat = false
+		local timeToImpact = 1.05
 		local minHeadGap = 1e9
 		local minBodyGap = 1e9
 		local endPrimaryGap = 1e9
@@ -1551,9 +1650,11 @@ local function pickBestEscapeDirRollout(me, myStableSz, threatSnakes, threatHead
 			local midX, midZ = (prevX + sx) * 0.5, (prevZ + sz) * 0.5
 			if isPointBlocked(w, midX, midZ, myHalf + 2.5) or isPointBlocked(w, sx, sz, myHalf + 2.5) then
 				hitWall = true
+				timeToImpact = t
 				break
 			end
 
+			local stepMinGap = 1e9
 			for k = 1, thCount do
 				local ah = activeHeads[k]
 				local tSpd = ah.spd
@@ -1571,19 +1672,8 @@ local function pickBestEscapeDirRollout(me, myStableSz, threatSnakes, threatHead
 				if gh < minHeadGap then
 					minHeadGap = gh
 				end
-				if stepIdx == 6 then
-					if gh < endPrimaryGap then
-						endPrimaryGap = gh
-					end
-					if tSpd > 15 then
-						local ex, ez = sx - tx, sz - tz
-						local ed = math.sqrt(ex * ex + ez * ez)
-						if ed > 0.1 then
-							local gAlign = (ex / ed) * math.cos(ga) + (ez / ed) * math.sin(ga)
-							endAlignSum = endAlignSum + (1 - gAlign)
-							endAlignCount = endAlignCount + 1
-						end
-					end
+				if gh < stepMinGap then
+					stepMinGap = gh
 				end
 			end
 
@@ -1593,6 +1683,34 @@ local function pickBestEscapeDirRollout(me, myStableSz, threatSnakes, threatHead
 				if gb < minBodyGap then
 					minBodyGap = gb
 				end
+				if gb < stepMinGap then
+					stepMinGap = gb
+				end
+			end
+
+			-- FIX #1 (CRITICAL): IMMEDIATELY ABORT ON THREAT COLLISION!
+			-- Prevents suicidal 180-deg rays from ghosting through a killer's head for fake endGap/overshoot points!
+			if stepMinGap <= 6 then
+				hitThreat = true
+				timeToImpact = t
+				endPrimaryGap = stepMinGap
+				break
+			end
+
+			if stepIdx == 6 then
+				endPrimaryGap = stepMinGap
+				for k = 1, thCount do
+					local ah = activeHeads[k]
+					if ah.spd > 15 then
+						local ex, ez = sx - hxArr[k], sz - hzArr[k]
+						local ed = math.sqrt(ex * ex + ez * ez)
+						if ed > 0.1 then
+							local gAlign = (ex / ed) * math.cos(haArr[k]) + (ez / ed) * math.sin(haArr[k])
+							endAlignSum = endAlignSum + (1 - gAlign)
+							endAlignCount = endAlignCount + 1
+						end
+					end
+				end
 			end
 		end
 
@@ -1601,17 +1719,40 @@ local function pickBestEscapeDirRollout(me, myStableSz, threatSnakes, threatHead
 			local macroDot = rx * macroUX + rz * macroUZ
 			local avgOvershoot = endAlignCount > 0 and (endAlignSum / endAlignCount) or 0
 
-			-- Emergency fallback (maximizes real survival gap + overshoot juke + bisector escape!)
-			local fbScore = minGap * 165
-				+ math.min(endPrimaryGap, 180) * 32
-				+ macroDot * 380
-				+ avgOvershoot * (fasterPursuerClose and 650 or 260)
+			-- FIX #2 (CRITICAL): Hard anti-mouth guardrail! NEVER turn straight into a closing threat's mouth!
+			local mouthPen = 0
+			for k = 1, thCount do
+				local ah = activeHeads[k]
+				if ah.gap < 120 and ah.closing > 15 then
+					local toThX, toThZ = ah.rawX - mpX, ah.rawZ - mpZ
+					local td = math.sqrt(toThX * toThX + toThZ * toThZ)
+					if td > 0.1 then
+						local intoDot = rx * (toThX / td) + rz * (toThZ / td)
+						if intoDot > 0.60 then -- Within ~53 deg of steering straight into killer's mouth!
+							mouthPen = mouthPen - (intoDot - 0.60) * 18000
+						end
+					end
+				end
+			end
+
+			-- Emergency fallback: strictly prefers non-colliding rays -> longest time-to-impact -> max minGap (ZERO ghost bonus!)
+			local fbScore = (hitThreat and 0 or 8000)
+				+ timeToImpact * 2400
+				+ minGap * 120
+				+ macroDot * 520
+				+ mouthPen
+			if not hitThreat then
+				fbScore = fbScore + math.min(endPrimaryGap, 180) * 28 + avgOvershoot * 650
+			end
+			if lastFleeDir then
+				fbScore = fbScore + (rx * lastFleeDir.X + rz * lastFleeDir.Z) * 180
+			end
 			if fbScore > fbBestScore then
 				fbBestScore = fbScore
 				fbBestDir = ray
 			end
 
-			if minGap >= safeGapGate then
+			if (not hitThreat) and minGap >= safeGapGate then
 				local dwx = math.max(0, arena.hx - math.abs(sx - arena.cx))
 				local dwz = math.max(0, arena.hz - math.abs(sz - arena.cz))
 				local endMinWall = math.min(dwx, dwz)
@@ -1619,7 +1760,7 @@ local function pickBestEscapeDirRollout(me, myStableSz, threatSnakes, threatHead
 				local flWall = wallClearanceLong(w, sx, sz, math.cos(ca + 0.78), math.sin(ca + 0.78), myHalf, 120)
 				local frWall = wallClearanceLong(w, sx, sz, math.cos(ca - 0.78), math.sin(ca - 0.78), myHalf, 120)
 
-				local score = 0
+				local score = mouthPen
 				score = score + macroDot * macroWeight
 
 				if endMinWall < 150 then
@@ -1635,8 +1776,9 @@ local function pickBestEscapeDirRollout(me, myStableSz, threatSnakes, threatHead
 				score = score + math.min(minGap, 90) * 24
 				score = score + avgOvershoot * overshootWeight
 
-				if lastFleeDir and not fasterPursuerClose then
-					score = score + (rx * lastFleeDir.X + rz * lastFleeDir.Z) * 165
+				-- FIX #4: Keep smooth continuity even during faster-pursuer jukes so we never chatter left-right!
+				if lastFleeDir then
+					score = score + (rx * lastFleeDir.X + rz * lastFleeDir.Z) * 185
 				elseif currentHeading then
 					score = score + (rx * currentHeading.X + rz * currentHeading.Z) * 50
 				end
@@ -1651,7 +1793,8 @@ local function pickBestEscapeDirRollout(me, myStableSz, threatSnakes, threatHead
 
 	local chosen = safeBestDir or fbBestDir
 	lastFleeDir = chosen
-	local tag = (safeBestDir == nil) and "EMERGENCY" or (isPincer and "PINCER-EVADE" or (antiCornerRing and "RING-EVADE" or "JUKING"))
+	local tag = (safeBestDir == nil) and "EMERGENCY"
+		or (fasterPursuerClose and "JUKE-2X" or (isPincer and "PINCER-EVADE" or (antiCornerRing and "RING-EVADE" or "JUKING")))
 	return chosen, tag
 end
 
@@ -3155,7 +3298,7 @@ genv.MERGE_CLEANUP = function()
 	playOn, godOn, auraOn, godFarm = false, false, false, false
 	autoBoostOn, speedOn = false, false
 	currentTarget, currentTargetIsSnake, currentHeading, prevHeadPos = nil, false, nil, nil
-	isFleeingState, lastFleeDir, orbitSign, fleeLockUntil = false, nil, 0, 0
+	isFleeingState, lastFleeDir, orbitSign, jukeSide, jukeUntil, fleeLockUntil = false, nil, 0, 0, 0, 0
 	lockPart, antiCircleDir, antiCircleUntil = nil, nil, 0
 	trailBuf = {}
 	arenaCache.data = nil
