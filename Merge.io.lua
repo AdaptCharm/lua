@@ -1,4 +1,4 @@
--- Merge.io — Standalone Merged Script (v2.0 — Value-Optimized Pathfinder)
+-- Merge.io — Standalone Merged Script (v3.0 — Value-Optimized Pathfinder)
 -- Replaces Skyline Network Loader + Loader Core + Merge.io.lua
 -- Load via: loadstring(game:HttpGet("https://raw.githubusercontent.com/AdaptCharm/lua/main/Merge.io.lua?t=" .. os.time()))()
 
@@ -146,19 +146,29 @@ end
 local function readExactCubeValue(part)
 	local sx = part.Size.X
 	local cached = valCache[part]
-	if cached and math.abs(cached.sx - sx) < 0.05 then
-		return cached.val
+	if cached then
+		if cached.lbl and cached.lbl.Parent then
+			local txt = cached.lbl.Text
+			if txt ~= cached.lastTxt then
+				cached.lastTxt = txt
+				cached.val = parseValueText(txt)
+			end
+			if cached.val then
+				return cached.val
+			end
+		elseif math.abs(cached.sx - sx) < 0.05 then
+			return cached.val
+		end
 	end
 
 	local val = nil
-
-	-- 1. Check displayed text on the cube (SurfaceGui / BillboardGui TextLabel)
 	local lbl = part:FindFirstChildWhichIsA("TextLabel", true)
+	local lastTxt = nil
 	if lbl and lbl.Text and lbl.Text ~= "" then
-		val = parseValueText(lbl.Text)
+		lastTxt = lbl.Text
+		val = parseValueText(lastTxt)
 	end
 
-	-- 2. Check numeric attributes directly on the cube
 	if not val then
 		for _, attr in ipairs(DIRECT_ATTRS) do
 			local a = part:GetAttribute(attr)
@@ -175,7 +185,6 @@ local function readExactCubeValue(part)
 		end
 	end
 
-	-- 3. Check tier/exponent attributes (2^tier)
 	if not val then
 		for _, attr in ipairs(TIER_ATTRS) do
 			local a = part:GetAttribute(attr)
@@ -186,7 +195,7 @@ local function readExactCubeValue(part)
 		end
 	end
 
-	valCache[part] = { sx = sx, val = val }
+	valCache[part] = { sx = sx, val = val, lbl = lbl, lastTxt = lastTxt }
 	return val
 end
 
@@ -455,7 +464,7 @@ end
 
 local Window = SN:CreateWindow({
 	Title = "Merge.io",
-	Subtitle = "Custom Build v2.0",
+	Subtitle = "Custom Build v3.0",
 	Theme = Blue,
 	Size = UDim2.fromOffset(500, 420),
 })
@@ -996,4 +1005,4 @@ genv.MERGE_CLEANUP = function()
 	end
 end
 
-SN:Notify({ Title = "Merge.io", Content = "Custom build v2.0 loaded", Duration = 3 })
+SN:Notify({ Title = "Merge.io", Content = "Custom build v3.0 loaded", Duration = 3 })
