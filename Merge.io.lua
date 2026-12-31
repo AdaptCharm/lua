@@ -1,4 +1,4 @@
--- Merge.io — Standalone Merged Script (v3.0 — Value-Optimized Pathfinder)
+-- Merge.io — Standalone Merged Script (v4.0 — Wall-Aware Pathfinder + Predictive Threat Evasion)
 -- Replaces Skyline Network Loader + Loader Core + Merge.io.lua
 -- Load via: loadstring(game:HttpGet("https://raw.githubusercontent.com/AdaptCharm/lua/main/Merge.io.lua?t=" .. os.time()))()
 
@@ -219,12 +219,13 @@ local function pointToSegDistXZ(ax, az, bx, bz, px, pz)
 end
 
 -- =========================================================
--- PATHFINDER SETTINGS & STATE
+-- PATHFINDER & EVASION SETTINGS / STATE
 -- =========================================================
 local playOn, godOn, auraOn, auraR, godFarm = false, false, false, 60, false
 local autoBoostOn, speedOn = false, false
 local scanRadius = 280
 local sizePriority = 6 -- 1 = favor closest, 10 = aggressively favor largest cubes
+local fleeRadius = 95 -- Surface-to-surface gap (studs) to trigger threat evasion
 local boostForBig = true
 
 local currentTarget = nil
@@ -232,72 +233,311 @@ local currentHeading = nil
 local prevHeadPos = nil
 local targetDebugText = "Target: idle"
 
-local function segmentBlockedByThreat(mpX, mpZ, tx, tz, threatsList)
-	for _, p in ipairs(threatsList) do
-		local pp = p.Position
-		local dist, t = pointToSegDistXZ(mpX, mpZ, tx, tz, pp.X, pp.Z)
-		if t > 0.05 and dist < 26 + p.Size.X * 1.1 then
+-- Anti-circle & unreachable-target tracking
+local unreachableCubes = setmetatable({}, { __mode = "k" }) -- [part] = expireTime
+local lockPart = nil
+local lockStartT = 0
+local lockBestDist = 1e9
+local lockLastProgressT = 0
+local trailBuf = {}
+local lastTrailT = 0
+local antiCircleUntil = 0
+local antiCircleDir = nil
+
+-- Real-time enemy velocity tracking (weak keys so destroyed parts GC cleanly)
+local enemyVelCache = setmetatable({}, { __mode = "k" }) -- [part] = { x, z, vx, vz, t }
+
+-- Precomputed 16 unit directions around the XZ compass (22.5 deg steps)
+local RAYS_16 = {}
+for i = 0, 15 do
+	local a = (i / 16) * math.pi * 2
+	RAYS_16[i + 1] = Vector3.new(math.cos(a), 0, math.sin(a))
+end
+
+-- =========================================================
+-- WALL RAYCASTING HELPERS
+-- =========================================================
+local function isPointBlocked(w, x, z, half)
+	if not w then
+		return false
+	end
+	local ok, bl = pcall(Move.blocked, w, x, z, half)
+	return ok and bl == true
+end
+
+-- Returns true if any wall lies strictly between (ax, az) and (bx, bz)
+local function isSegmentBlockedByWall(w, ax, az, bx, bz, half, stopEarly)
+	if not w then
+		return false
+	end
+	local dx, dz = bx - ax, bz - az
+	local dist = math.sqrt(dx * dx + dz * dz)
+	local maxCheck = math.min(dist - (stopEarly or 0), 170)
+	if maxCheck <= 6 then
+		return false
+	end
+	local ux, uz = dx / dist, dz / dist
+	local step = math.max(6, half * 1.15)
+	local d = step
+	while d <= maxCheck do
+		if isPointBlocked(w, ax + ux * d, az + uz * d, half) then
 			return true
 		end
+		d = d + step
+	end
+	if isPointBlocked(w, ax + ux * maxCheck, az + uz * maxCheck, half) then
+		return true
 	end
 	return false
 end
 
+-- How far (0..maxDist) a ray is free of walls
+local function wallClearance(w, x, z, dir, half, maxDist)
+	if not w then
+		return maxDist
+	end
+	local step = math.max(6, half * 1.1)
+	local d = step
+	while d <= maxDist do
+		if isPointBlocked(w, x + dir.X * d, z + dir.Z * d, half) then
+			return d - step
+		end
+		d = d + step
+	end
+	return maxDist
+end
+
 -- =========================================================
--- VALUE-OPTIMIZED 2-HOP + CORRIDOR PATHFINDER
+-- REAL-TIME PREDICTIVE THREAT SCANNER (runs every Heartbeat)
 -- =========================================================
-local function scan(me, radius, safe)
+local function evaluateThreats(me)
 	local v = view()
 	if not v then
-		targetDebugText = "Target: no view"
-		return nil, nil, 0, false
+		return {}, false, 1e9, 0
 	end
 
+	local now = os.clock()
 	local mp = me.Position
 	local mpX, mpZ = mp.X, mp.Z
 	local mySize = me.Size.X
-	local maxEdibleSize = mySize * 1.001
+	local myHalf = mySize * 0.5
+	-- Treat equal-sized and larger snakes (>= 97% of our size) as lethal threats
+	local threatSizeFloor = mySize * 0.97
 
-	local danger = Vector3.zero
-	local threats = 0
-	local tl = {}
+	local threatsList = {}
+	local inDanger = false
+	local closestGap = 1e9
+	local activeThreatCount = 0
 
-	-- Pass 1: Collect bigger enemy snake segments (threats)
 	for _, c in ipairs(v:GetChildren()) do
 		if c.Name == "Snake" and c ~= me.Parent then
 			for _, p in ipairs(c:GetChildren()) do
-				if p:IsA("MeshPart") and p.Position.Y > -500 and p.Size.X > maxEdibleSize then
-					tl[#tl + 1] = p
-					local off = flat(mp - p.Position)
-					local d = off.Magnitude
-					if d < 50 + p.Size.X and d > 0.01 then
-						danger = danger + off.Unit * (1 / math.max(d, 1)) * 100
-						threats = threats + 1
+				if p:IsA("MeshPart") and p.Position.Y > -500 and p.Size.X >= threatSizeFloor then
+					local pp = p.Position
+					local px, pz = pp.X, pp.Z
+					local pSize = p.Size.X
+					local pHalf = pSize * 0.5
+
+					-- Estimate instantaneous velocity with smoothing + speed clamp
+					local vx, vz = 0, 0
+					local prev = enemyVelCache[p]
+					if prev then
+						local dt = now - prev.t
+						if dt > 0.015 and dt < 0.6 then
+							local ivx = (px - prev.x) / dt
+							local ivz = (pz - prev.z) / dt
+							local spd = math.sqrt(ivx * ivx + ivz * ivz)
+							if spd <= 200 then
+								vx = prev.vx * 0.45 + ivx * 0.55
+								vz = prev.vz * 0.45 + ivz * 0.55
+							end
+						elseif dt <= 0.015 then
+							vx, vz = prev.vx, prev.vz
+						end
+					end
+					enemyVelCache[p] = { x = px, z = pz, vx = vx, vz = vz, t = now }
+
+					local dx, dz = mpX - px, mpZ - pz
+					local dist = math.sqrt(dx * dx + dz * dz)
+					local gap = dist - (myHalf + pHalf)
+
+					-- Predict enemy position 0.55s ahead to catch boosting head-on rushes early
+					local fx, fz = px + vx * 0.55, pz + vz * 0.55
+					local fdx, fdz = mpX - fx, mpZ - fz
+					local fGap = math.sqrt(fdx * fdx + fdz * fdz) - (myHalf + pHalf)
+
+					-- Extra early warning if the enemy segment is actively closing toward us
+					local closingSpeed = 0
+					if dist > 0.1 then
+						closingSpeed = (vx * (dx / dist)) + (vz * (dz / dist))
+					end
+					local triggerGap = fleeRadius + math.max(0, closingSpeed * 0.55)
+					local effGap = math.min(gap, fGap)
+
+					threatsList[#threatsList + 1] = {
+						part = p,
+						x = px,
+						z = pz,
+						vx = vx,
+						vz = vz,
+						fx = fx,
+						fz = fz,
+						sz = pSize,
+						half = pHalf,
+						gap = gap,
+						effGap = effGap,
+						closing = closingSpeed,
+					}
+
+					if effGap < closestGap then
+						closestGap = effGap
+					end
+					if effGap < triggerGap then
+						inDanger = true
+						activeThreatCount = activeThreatCount + 1
 					end
 				end
 			end
 		end
 	end
 
-	-- Pass 2: Gather edible cubes within scan radius (auto-fallback to whole map if local radius is empty)
+	return threatsList, inDanger, closestGap, activeThreatCount
+end
+
+-- =========================================================
+-- 16-RAY SAFE STEERING (Wall-free + Threat-safe)
+-- =========================================================
+local function pickBestSafeDir(me, preferredDir, threatsList, fleeing)
+	local w = genv.MERGE_WORLD
+	local mp = me.Position
+	local mpX, mpZ = mp.X, mp.Z
+	local myHalf = me.Size.X * 0.5 + 1.5
+	local lookDist = fleeing and 56 or 44
+
+	local bestDir = preferredDir or currentHeading or RAYS_16[1]
+	local bestScore = -1e18
+
+	for _, ray in ipairs(RAYS_16) do
+		local clearD = wallClearance(w, mpX, mpZ, ray, myHalf, lookDist)
+		local score = 0
+
+		-- Strong penalty if a wall blocks us in the near term
+		if clearD < 14 then
+			score = score - 5000 + clearD * 80
+		elseif clearD < lookDist then
+			score = score - (lookDist - clearD) * 28
+		else
+			score = score + 180
+		end
+
+		-- Evaluate safety against all nearby threat segments along this ray (now & 0.55s ahead)
+		local minThreatGap = 1e9
+		if #threatsList > 0 then
+			local sampleDist = math.min(clearD, fleeing and 44 or 32)
+			local sx1, sz1 = mpX + ray.X * math.min(sampleDist, 18), mpZ + ray.Z * math.min(sampleDist, 18)
+			local sx2, sz2 = mpX + ray.X * sampleDist, mpZ + ray.Z * sampleDist
+			for _, th in ipairs(threatsList) do
+				if th.effGap < fleeRadius + 110 then
+					local d1 = math.sqrt((sx1 - th.x) ^ 2 + (sz1 - th.z) ^ 2) - (myHalf + th.half)
+					local d2 = math.sqrt((sx2 - th.fx) ^ 2 + (sz2 - th.fz) ^ 2) - (myHalf + th.half)
+					local g = math.min(d1, d2)
+					if g < minThreatGap then
+						minThreatGap = g
+					end
+					-- Add repulsion for every close threat so we don't flee from one snake into another
+					if g < fleeRadius + 30 then
+						score = score - ((fleeRadius + 30 - g) * (fleeing and 26 or 14))
+					end
+				end
+			end
+			if minThreatGap < 1e8 then
+				score = score + math.min(minThreatGap, 160) * (fleeing and 18 or 6)
+			end
+		end
+
+		-- Prefer continuing near current heading (avoid slow hairpin turns into a pursuer)
+		if currentHeading then
+			local hDot = ray.X * currentHeading.X + ray.Z * currentHeading.Z
+			score = score + hDot * (fleeing and 95 or 45)
+		end
+
+		-- Alignment with desired target direction when not fleeing
+		if preferredDir and not fleeing then
+			local pDot = ray.X * preferredDir.X + ray.Z * preferredDir.Z
+			score = score + pDot * 650
+		end
+
+		if score > bestScore then
+			bestScore = score
+			bestDir = ray
+		end
+	end
+
+	return bestDir
+end
+
+local function segmentBlockedByThreat(mpX, mpZ, tx, tz, myHalf, threatsList)
+	for _, th in ipairs(threatsList) do
+		if th.effGap < fleeRadius + 160 then
+			local margin = 38 + myHalf + th.half
+			local dist1, t1 = pointToSegDistXZ(mpX, mpZ, tx, tz, th.x, th.z)
+			if t1 > 0.04 and dist1 < margin then
+				return true
+			end
+			local dist2, t2 = pointToSegDistXZ(mpX, mpZ, tx, tz, th.fx, th.fz)
+			if t2 > 0.04 and dist2 < margin then
+				return true
+			end
+		end
+	end
+	return false
+end
+
+-- =========================================================
+-- VALUE-OPTIMIZED, WALL-AWARE 2-HOP + CORRIDOR PATHFINDER
+-- =========================================================
+local function scanCubes(me, radius, safe, threatsList)
+	local v = view()
+	if not v then
+		return nil, false, "Target: no view"
+	end
+
+	local now = os.clock()
+	local w = genv.MERGE_WORLD
+	local mp = me.Position
+	local mpX, mpZ = mp.X, mp.Z
+	local mySize = me.Size.X
+	local myHalf = mySize * 0.5 + 1.2
+	local maxEdibleSize = mySize * 1.001
+
 	local function collectCubes(searchRad)
 		local list = {}
 		local exactCount = 0
 		local minSz = 1e9
 		for _, c in ipairs(v:GetChildren()) do
 			if c.Name == "Cube" and c:IsA("BasePart") then
+				-- Skip temporarily blacklisted unreachable cubes
+				local banUntil = unreachableCubes[c]
+				if banUntil and now < banUntil then
+					continue
+				end
+
 				local cp = c.Position
 				if cp.Y > -500 and c.Size.X <= maxEdibleSize then
 					local dx, dz = cp.X - mpX, cp.Z - mpZ
 					local d = math.sqrt(dx * dx + dz * dz)
 					if d < searchRad then
 						local ok = true
-						if safe then
-							for _, p in ipairs(tl) do
-								local pp = p.Position
-								local tdx, tdz = cp.X - pp.X, cp.Z - pp.Z
-								local margin = 80 + p.Size.X
-								if (tdx * tdx + tdz * tdz) < (margin * margin) then
+						if safe and #threatsList > 0 then
+							for _, th in ipairs(threatsList) do
+								local margin = fleeRadius + th.half + 20
+								local tdx1, tdz1 = cp.X - th.x, cp.Z - th.z
+								if (tdx1 * tdx1 + tdz1 * tdz1) < (margin * margin) then
+									ok = false
+									break
+								end
+								local tdx2, tdz2 = cp.X - th.fx, cp.Z - th.fz
+								if (tdx2 * tdx2 + tdz2 * tdz2) < (margin * margin) then
 									ok = false
 									break
 								end
@@ -337,14 +577,12 @@ local function scan(me, radius, safe)
 
 	if #cands == 0 then
 		currentTarget = nil
-		targetDebugText = "Target: none"
-		return nil, danger, threats, false
+		return nil, false, "Target: none safe"
 	end
 
-	-- Use exact numeric values if the map exposes them, otherwise consistent exponential Size.X scaling
 	local useExact = exactCount >= math.max(1, math.floor(#cands * 0.5))
-	local alpha = 0.55 + sizePriority * 0.08 -- Exact value exponent (at 6 -> 1.03)
-	local beta = 0.60 + sizePriority * 0.22 -- Size.X fallback exponent (at 6 -> 1.92)
+	local alpha = 0.55 + sizePriority * 0.08
+	local beta = 0.60 + sizePriority * 0.22
 	local turnCost = 14 + mySize * 1.4
 	local hx = currentHeading and currentHeading.X or 0
 	local hz = currentHeading and currentHeading.Z or 0
@@ -357,7 +595,6 @@ local function scan(me, radius, safe)
 			rawVal = item.exact
 			item.weight = rawVal ^ alpha
 		else
-			-- Exponential scaling on Size.X so each tier strongly beats lower tiers
 			local delta = math.max(0, item.sz - minSz)
 			rawVal = 2 ^ (delta * beta)
 			item.weight = rawVal
@@ -373,28 +610,33 @@ local function scan(me, radius, safe)
 		item.baseScore = item.weight / item.effD
 	end
 
-	-- Sort descending by single-cube value-per-distance rate
 	table.sort(cands, function(a, b)
 		return a.baseScore > b.baseScore
 	end)
 
-	-- Evaluate top K candidates with corridor sweep + 2-hop cluster lookahead
-	local topK = math.min(#cands, 28)
+	local topK = math.min(#cands, 32)
 	local corridorLimit = math.min(#cands, 90)
 	local sweepWidthBase = mySize * 0.85 + 3.5
 
 	local bestItem = nil
 	local bestScore = -1
+	local wallSkipped = 0
 
 	for i = 1, topK do
 		local A = cands[i]
 
-		-- Skip cubes whose direct path slices right across a bigger snake
-		if safe and #tl > 0 and segmentBlockedByThreat(mpX, mpZ, A.x, A.z, tl) then
+		-- 1. Reject cubes behind walls / inside walled enclosures!
+		if w and isSegmentBlockedByWall(w, mpX, mpZ, A.x, A.z, myHalf, mySize * 0.65 + A.sz * 0.5) then
+			wallSkipped = wallSkipped + 1
 			continue
 		end
 
-		-- Corridor bonus: free cubes eaten directly along the line from head -> A
+		-- 2. Reject cubes whose straight line crosses an enemy threat
+		if safe and #threatsList > 0 and segmentBlockedByThreat(mpX, mpZ, A.x, A.z, myHalf, threatsList) then
+			continue
+		end
+
+		-- 3. Corridor sweep bonus: edible cubes on the line head -> A
 		local corridorVal = 0
 		for j = 1, corridorLimit do
 			if j ~= i then
@@ -411,26 +653,28 @@ local function scan(me, radius, safe)
 		local totalVal1 = A.weight + corridorVal
 		local score = totalVal1 / A.effD
 
-		-- 2-hop lookahead: check if eating A chains immediately into another high-value cube C
+		-- 4. 2-hop cluster lookahead (only chain into C if A->C is also wall-free)
 		for j = 1, topK do
 			if j ~= i then
 				local C = cands[j]
 				local dx, dz = C.x - A.x, C.z - A.z
 				local dAC = math.sqrt(dx * dx + dz * dz)
 				if dAC > 0.5 and dAC < 115 then
-					local dot2 = (dx / dAC) * A.ux + (dz / dAC) * A.uz
-					local turn2 = (1 - dot2) * (turnCost * 0.7)
-					local twoHopScore = (totalVal1 + C.weight * 0.85) / (A.effD + dAC + turn2)
-					if twoHopScore > score then
-						score = twoHopScore
+					if not (w and isSegmentBlockedByWall(w, A.x, A.z, C.x, C.z, myHalf, mySize * 0.65 + C.sz * 0.5)) then
+						local dot2 = (dx / dAC) * A.ux + (dz / dAC) * A.uz
+						local turn2 = (1 - dot2) * (turnCost * 0.7)
+						local twoHopScore = (totalVal1 + C.weight * 0.85) / (A.effD + dAC + turn2)
+						if twoHopScore > score then
+							score = twoHopScore
+						end
 					end
 				end
 			end
 		end
 
-		-- Stickiness hysteresis so the snake finishes eating its locked cube instead of jittering
+		-- Lock-on hysteresis
 		if A.part == currentTarget then
-			score = score * 1.22
+			score = score * 1.18
 		end
 
 		if score > bestScore then
@@ -439,34 +683,109 @@ local function scan(me, radius, safe)
 		end
 	end
 
-	-- Fallback if every topK candidate had a blocked path
+	-- IMPORTANT: If every top candidate was blocked by walls or threats, return nil
+	-- so stepSteer cruises in open safe space instead of circling a wall or diving into an enemy!
 	if not bestItem then
-		bestItem = cands[1]
+		currentTarget = nil
+		return nil, false, ("Cruising open (skipped %d wall/threat)"):format(wallSkipped)
 	end
 
 	currentTarget = bestItem.part
 	local targetIsBig = (bestItem.weight >= maxWeight * 0.35) and (bestItem.sz >= mySize * 0.55)
 	local valLabel = useExact and formatShort(bestItem.exact) or ("sz " .. ("%.1f"):format(bestItem.sz))
-	targetDebugText = ("Target: %s (d=%d, %s)"):format(valLabel, math.floor(bestItem.d), useExact and "exact" or "size")
+	local label = ("Target: %s (d=%d, %s)"):format(valLabel, math.floor(bestItem.d), useExact and "exact" or "size")
 
-	return bestItem.part, danger, threats, targetIsBig
+	return bestItem.part, targetIsBig, label
 end
 
-local cache = { t = 0 }
-local function cachedScan(me, radius, safe)
+local cubeCache = { t = 0 }
+local function cachedCubeScan(me, radius, safe, threatsList)
 	local now = os.clock()
-	if cache.me ~= me or cache.safe ~= safe or cache.radius ~= radius or now - cache.t > 0.10 then
-		local a, b, c, big = scan(me, radius, safe)
-		cache = { t = now, me = me, safe = safe, radius = radius, a = a, b = b, c = c, big = big }
+	if
+		cubeCache.me ~= me
+		or cubeCache.safe ~= safe
+		or cubeCache.radius ~= radius
+		or (cubeCache.part and (not cubeCache.part.Parent or (unreachableCubes[cubeCache.part] and now < unreachableCubes[cubeCache.part])))
+		or now - cubeCache.t > 0.10
+	then
+		local part, big, lbl = scanCubes(me, radius, safe, threatsList)
+		cubeCache = { t = now, me = me, safe = safe, radius = radius, part = part, big = big, lbl = lbl }
 	end
-	return cache.a, cache.b, cache.c, cache.big
+	return cubeCache.part, cubeCache.big, cubeCache.lbl
+end
+
+-- =========================================================
+-- ANTI-CIRCLE & TARGET PROGRESS WATCHDOG
+-- =========================================================
+local function updateCircleAndTargetWatchdog(me, target, threatsList)
+	local now = os.clock()
+	local mp = me.Position
+
+	-- 1. Target progress watchdog: blacklist cube if we fail to close distance for > 1.8s
+	if target and target.Parent then
+		local dist = flat(target.Position - mp).Magnitude
+		if target ~= lockPart then
+			lockPart = target
+			lockStartT = now
+			lockBestDist = dist
+			lockLastProgressT = now
+		else
+			if dist < lockBestDist - 3.5 then
+				lockBestDist = dist
+				lockLastProgressT = now
+			elseif (now - lockLastProgressT > 1.8) or (now - lockStartT > 4.5) then
+				-- Cannot reach this cube cleanly — blacklist it for 12s
+				unreachableCubes[target] = now + 12
+				currentTarget = nil
+				lockPart = nil
+				cubeCache.t = 0
+				return true
+			end
+		end
+	else
+		lockPart = nil
+	end
+
+	-- 2. Orbit / circle detector: track head trail over last 2.4 seconds
+	if now - lastTrailT >= 0.2 then
+		lastTrailT = now
+		trailBuf[#trailBuf + 1] = { x = mp.X, z = mp.Z, t = now }
+		while #trailBuf > 0 and (now - trailBuf[1].t) > 2.4 do
+			table.remove(trailBuf, 1)
+		end
+		if #trailBuf >= 9 then
+			local pathLen = 0
+			for i = 2, #trailBuf do
+				local dx = trailBuf[i].x - trailBuf[i - 1].x
+				local dz = trailBuf[i].z - trailBuf[i - 1].z
+				pathLen = pathLen + math.sqrt(dx * dx + dz * dz)
+			end
+			local first, last = trailBuf[1], trailBuf[#trailBuf]
+			local netDisp = math.sqrt((last.x - first.x) ^ 2 + (last.z - first.z) ^ 2)
+			-- Moving in a loop (high path length, tiny net progress) OR physically wedged
+			if (pathLen > 24 and netDisp < 18) or (pathLen < 4) then
+				if target then
+					unreachableCubes[target] = now + 15
+				end
+				currentTarget = nil
+				lockPart = nil
+				cubeCache.t = 0
+				trailBuf = {}
+				antiCircleDir = pickBestSafeDir(me, nil, threatsList, false)
+				antiCircleUntil = now + 1.25
+				return true
+			end
+		end
+	end
+
+	return false
 end
 
 local Window = SN:CreateWindow({
 	Title = "Merge.io",
-	Subtitle = "Custom Build v3.0",
+	Subtitle = "Custom Build v4.0",
 	Theme = Blue,
-	Size = UDim2.fromOffset(500, 420),
+	Size = UDim2.fromOffset(500, 440),
 })
 
 local alive = true
@@ -486,98 +805,116 @@ local function loop(sec, name, every, fn)
 end
 
 local steerLock = false
-local lastPos, lastT, escapeUntil, escapeDir = nil, 0, 0, nil
+local boostHeldBySteer = false
 
-local function clearDir(me, dir)
-	local w, st = genv.MERGE_WORLD, genv.MERGE_STATE
-	if not w or not st then
-		return dir
+local function setBoostState(want)
+	if want ~= boostHeldBySteer then
+		boostHeldBySteer = want
+		pcall(Ctl.press, "boost", want)
+	elseif want then
+		-- Keep refreshing press periodically if needed by game controller
+		pcall(Ctl.press, "boost", true)
 	end
-	local half = me.Size.X / 2 + 1
-	local mp = me.Position
-	local function free(d)
-		for _, L in ipairs({ 6, 14, 24 }) do
-			local ok, bl = pcall(Move.blocked, w, mp.X + d.X * L, mp.Z + d.Z * L, half)
-			if ok and bl then
-				return false
-			end
-		end
-		return true
-	end
-	if free(dir) then
-		return dir
-	end
-	local ang = { 0.4, -0.4, 0.8, -0.8, 1.2, -1.2, 1.7, -1.7, 2.3, -2.3, 3.14 }
-	for _, a in ipairs(ang) do
-		local c, s = math.cos(a), math.sin(a)
-		local d = Vector3.new(dir.X * c - dir.Z * s, 0, dir.X * s + dir.Z * c)
-		if free(d) then
-			return d
-		end
-	end
-	return dir
 end
 
 local function stepSteer()
 	local me = myCube()
 	if not me then
-		Ctl.force(nil)
+		if steerLock then
+			steerLock = false
+			Ctl.force(nil)
+		end
 		prevHeadPos = nil
+		lockPart = nil
+		trailBuf = {}
 		return
 	end
+
+	local now = os.clock()
 	local mp = me.Position
 
-	-- Track actual heading vector from head movement for turn-cost calculation
+	-- Track actual heading vector from head movement
 	if prevHeadPos then
 		local delta = flat(mp - prevHeadPos)
-		if delta.Magnitude > 0.25 then
+		if delta.Magnitude > 0.2 then
 			currentHeading = delta.Unit
 		end
 	end
 	prevHeadPos = mp
 
-	local target, danger, threats = cachedScan(me, scanRadius, godFarm)
-	local dir
-	if (godOn or godFarm) and danger and threats > 0 and danger.Magnitude > 0 then
-		dir = danger.Unit
-	end
-	if not dir and (playOn or godFarm) and target then
-		dir = dirTo(mp, target.Position)
-	end
-	if not dir and auraOn then
-		local t2 = cachedScan(me, auraR, false)
-		if t2 then
-			dir = dirTo(mp, t2.Position)
+	-- 1. REAL-TIME threat check EVERY Heartbeat (zero cache delay!)
+	local threatsList, inDanger, closestGap, threatCount = evaluateThreats(me)
+
+	local dir = nil
+	local wantBoost = autoBoostOn or speedOn
+
+	if (godOn or godFarm) and inDanger then
+		-- HIGHEST PRIORITY: Evade immediately using 16-ray wall+threat-aware escape
+		antiCircleUntil = 0 -- Never let anti-circle override life-saving evasion
+		dir = pickBestSafeDir(me, nil, threatsList, true)
+		if godFarm then
+			genv.MERGE_INF = true
+			wantBoost = true
 		end
-	end
-	if dir then
-		local now = os.clock()
-		if now < escapeUntil and escapeDir then
-			dir = escapeDir
-		else
-			dir = clearDir(me, dir)
-			if lastPos and now - lastT > 0.8 then
-				if (flat(mp - lastPos)).Magnitude < 3 then
-					local a = math.random() * 6.283
-					escapeDir = Vector3.new(math.cos(a), 0, math.sin(a))
-					escapeDir = clearDir(me, escapeDir)
-					escapeUntil = now + 0.9
-					dir = escapeDir
-				end
-				lastPos, lastT = mp, now
-			elseif not lastPos then
-				lastPos, lastT = mp, now
-			end
-		end
+		targetDebugText = ("FLEEING (%d threat%s, gap=%d)"):format(
+			threatCount,
+			threatCount == 1 and "" or "s",
+			math.floor(closestGap)
+		)
+	elseif now < antiCircleUntil and antiCircleDir then
+		-- Breaking out of a detected circle / stuck pocket
+		dir = pickBestSafeDir(me, antiCircleDir, threatsList, false)
+		targetDebugText = "Breaking circle (moving to open area)"
 	else
-		lastPos = nil
+		local target, targetIsBig, lbl = nil, false, "Target: idle"
+		if playOn or godFarm then
+			target, targetIsBig, lbl = cachedCubeScan(me, scanRadius, godFarm, threatsList)
+			if updateCircleAndTargetWatchdog(me, target, threatsList) then
+				-- Blacklisted or broke circle — immediately re-pick open safe direction this frame
+				dir = antiCircleDir or pickBestSafeDir(me, nil, threatsList, false)
+				lbl = "Skipped unreachable cube"
+			elseif target and target.Parent then
+				local rawDir = dirTo(mp, target.Position)
+				if rawDir then
+					local w = genv.MERGE_WORLD
+					local myHalf = me.Size.X * 0.5 + 1.5
+					-- Only curve around an immediate obstacle/threat if rawDir isn't cleanly open
+					if isPointBlocked(w, mp.X + rawDir.X * 12, mp.Z + rawDir.Z * 12, myHalf)
+						or isPointBlocked(w, mp.X + rawDir.X * 24, mp.Z + rawDir.Z * 24, myHalf)
+					then
+						dir = pickBestSafeDir(me, rawDir, threatsList, false)
+					else
+						dir = rawDir
+					end
+				end
+				if godFarm and boostForBig and targetIsBig then
+					wantBoost = true
+				end
+			else
+				-- No safe/wall-free cube right now — cruise smoothly into open safe space
+				dir = pickBestSafeDir(me, currentHeading, threatsList, false)
+			end
+			targetDebugText = lbl
+		elseif auraOn then
+			local t2, _, lbl2 = cachedCubeScan(me, auraR, false, threatsList)
+			if t2 and t2.Parent then
+				dir = pickBestSafeDir(me, dirTo(mp, t2.Position), threatsList, false)
+			end
+			targetDebugText = lbl2
+		end
 	end
+
+	-- Apply steering + instant boost response
 	if dir then
 		steerLock = true
 		Ctl.force(dir)
 	elseif steerLock then
 		steerLock = false
 		Ctl.force(nil)
+	end
+
+	if godFarm or autoBoostOn or speedOn then
+		setBoostState(wantBoost)
 	end
 end
 
@@ -608,8 +945,8 @@ local function holdBoost(on, active)
 		pcall(Ctl.press, "boost", true)
 		task.wait(0.25)
 	end
-	if not autoBoostOn and not speedOn then
-		pcall(Ctl.press, "boost", false)
+	if not autoBoostOn and not speedOn and not godFarm then
+		setBoostState(false)
 	end
 end
 
@@ -641,7 +978,7 @@ m1:CreateToggle({
 local m3 = Main:CreateSection("Play")
 local lblTarget = m3:CreateLabel("Target: idle")
 task.spawn(function()
-	while alive and task.wait(0.35) do
+	while alive and task.wait(0.25) do
 		pcall(function()
 			lblTarget:SetText(targetDebugText)
 		end)
@@ -650,29 +987,17 @@ end)
 
 m3:CreateToggle({
 	Name = "Smart auto play",
-	Callback = function(on, active)
+	Callback = function(on)
 		godFarm = on
 		if on then
 			genv.MERGE_INF = true
-		elseif not speedOn then
-			genv.MERGE_INF = false
-		end
-		while alive and on and active() do
-			local me = myCube()
-			local wantBoost = autoBoostOn or speedOn
-			if not wantBoost and me then
-				local _, _, th, targetIsBig = cachedScan(me, scanRadius, godFarm)
-				local flee = th and th > 0
-				wantBoost = flee or (boostForBig and targetIsBig)
+		else
+			if not speedOn then
+				genv.MERGE_INF = false
 			end
-			pcall(Ctl.press, "boost", wantBoost)
-			task.wait(0.2)
-		end
-		if not autoBoostOn and not speedOn then
-			pcall(Ctl.press, "boost", false)
-		end
-		if not on and not speedOn then
-			genv.MERGE_INF = false
+			if not autoBoostOn and not speedOn then
+				setBoostState(false)
+			end
 		end
 	end,
 })
@@ -691,6 +1016,16 @@ m3:CreateSlider({
 	Step = 1,
 	Callback = function(n)
 		sizePriority = n
+	end,
+})
+m3:CreateSlider({
+	Name = "Flee distance (studs from threats)",
+	Min = 50,
+	Max = 200,
+	Default = 95,
+	Step = 5,
+	Callback = function(n)
+		fleeRadius = n
 	end,
 })
 m3:CreateSlider({
@@ -829,7 +1164,7 @@ v1:CreateToggle({
 									h.Parent = p
 									hl[p] = h
 								end
-								h.FillColor = p.Size.X > me.Size.X * 1.001
+								h.FillColor = p.Size.X >= me.Size.X * 0.97
 									and Color3.fromRGB(255, 60, 60)
 									or Color3.fromRGB(60, 255, 120)
 							end
@@ -976,6 +1311,8 @@ genv.MERGE_CLEANUP = function()
 	playOn, godOn, auraOn, godFarm = false, false, false, false
 	autoBoostOn, speedOn = false, false
 	currentTarget, currentHeading, prevHeadPos = nil, nil, nil
+	lockPart, antiCircleDir, antiCircleUntil = nil, nil, 0
+	trailBuf = {}
 	genv.MERGE_INF = false
 	if steerConn then
 		steerConn:Disconnect()
@@ -1005,4 +1342,4 @@ genv.MERGE_CLEANUP = function()
 	end
 end
 
-SN:Notify({ Title = "Merge.io", Content = "Custom build v3.0 loaded", Duration = 3 })
+SN:Notify({ Title = "Merge.io", Content = "Custom build v4.0 loaded", Duration = 3 })
