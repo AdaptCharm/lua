@@ -1,4 +1,4 @@
--- Merge.io — Standalone Merged Script (v8.0 — Anti-Corner Rollout Evasion + Arena-Ring Escape + High-Efficiency Hunter)
+-- Merge.io — Standalone Merged Script (v9.0 — Mega-Snake Physics Scaling + True Arena Bounds + JSON Black-Box Telemetry)
 -- Replaces Skyline Network Loader + Loader Core + Merge.io.lua
 -- Load via: loadstring(game:HttpGet("https://raw.githubusercontent.com/AdaptCharm/lua/main/Merge.io.lua?t=" .. os.time()))()
 
@@ -6,6 +6,11 @@ local CONFIG = {
 	GAME_ID = 10780713236, -- Merge.io Universe/GameId
 	ENFORCE_GAME_ID = true,
 	UI_LIB_URL = "https://gitlab.com/skyline-network-team/skyline-network/-/raw/main/Skyline%20Network/Skyline%20Network%20UI.luau?ref_type=heads",
+	SCRIPT_VERSION = "9.0",
+	LOG_FOLDER = "MergeIO_Logs",
+	LOG_FILE = "MergeIO_Logs/rounds.json",
+	MAX_STORED_ROUNDS = 50,
+	REPLAY_BUFFER_LEN = 40, -- 40 samples @ 0.25s = last 10 seconds before death
 }
 
 if CONFIG.ENFORCE_GAME_ID and game.GameId ~= CONFIG.GAME_ID then
@@ -109,10 +114,36 @@ local function wrapAngle(a)
 	return ((a + math.pi) % (math.pi * 2)) - math.pi
 end
 
+local function round1(n)
+	if type(n) ~= "number" or n ~= n or n == math.huge or n == -math.huge then
+		return 0
+	end
+	return math.floor(n * 10 + 0.5) / 10
+end
+
+local function round2(n)
+	if type(n) ~= "number" or n ~= n or n == math.huge or n == -math.huge then
+		return 0
+	end
+	return math.floor(n * 100 + 0.5) / 100
+end
+
 -- =========================================================
--- CUBE / SNAKE VALUE EXTRACTION (Labels + Attributes + ValueObjects + Size.X)
+-- CUBE / SNAKE VALUE EXTRACTION (Supports up to Quintillion/Sextillion+)
 -- =========================================================
-local SUFFIX = { k = 1e3, m = 1e6, b = 1e9, t = 1e12, q = 1e15 }
+local SUFFIX = {
+	k = 1e3,
+	m = 1e6,
+	b = 1e9,
+	t = 1e12,
+	q = 1e15,
+	qa = 1e15,
+	qi = 1e18,
+	sx = 1e21,
+	sp = 1e24,
+	oc = 1e27,
+	no = 1e30,
+}
 local valCache = setmetatable({}, { __mode = "k" })
 
 local function parseValueText(str)
@@ -120,7 +151,7 @@ local function parseValueText(str)
 		return nil
 	end
 	local clean = str:gsub("<[^>]+>", ""):gsub(",", ""):gsub("%s+", ""):lower()
-	local num, suf = clean:match("^([%d%.]+)([kmbtq]?)$")
+	local num, suf = clean:match("^([%d%.]+)([a-z]*)$")
 	if not num then
 		return nil
 	end
@@ -128,14 +159,27 @@ local function parseValueText(str)
 	if not n or n <= 0 then
 		return nil
 	end
-	return suf ~= "" and (n * (SUFFIX[suf] or 1)) or n
+	if suf == "" then
+		return n
+	end
+	local mult = SUFFIX[suf]
+	if not mult then
+		return nil
+	end
+	return n * mult
 end
 
 local function formatShort(n)
-	if not n then
+	if not n or n ~= n then
 		return "?"
 	end
-	if n >= 1e12 then
+	if n >= 1e21 then
+		return ("%.1fSx"):format(n / 1e21)
+	elseif n >= 1e18 then
+		return ("%.1fQi"):format(n / 1e18)
+	elseif n >= 1e15 then
+		return ("%.1fQ"):format(n / 1e15)
+	elseif n >= 1e12 then
 		return ("%.1fT"):format(n / 1e12)
 	elseif n >= 1e9 then
 		return ("%.1fB"):format(n / 1e9)
@@ -173,7 +217,7 @@ local function readValueFromAttributes(inst)
 	for k, v in pairs(attrs) do
 		local lk = tostring(k):lower()
 		if lk:find("tier") or lk:find("exp") or lk:find("pow") or lk == "level" then
-			if type(v) == "number" and v >= 1 and v <= 60 then
+			if type(v) == "number" and v >= 1 and v <= 90 then
 				return 2 ^ v
 			end
 		elseif lk:find("val") or lk:find("num") or lk:find("score") or lk:find("mass") or lk:find("amount") then
@@ -231,7 +275,7 @@ local function readExactCubeValue(part, checkModelFallback)
 				local v = ch.Value
 				local ln = ch.Name:lower()
 				if v and v > 0 then
-					if (ln:find("tier") or ln:find("exp") or ln:find("pow")) and v <= 60 then
+					if (ln:find("tier") or ln:find("exp") or ln:find("pow")) and v <= 90 then
 						val = 2 ^ v
 					else
 						val = v
@@ -283,24 +327,27 @@ local alwaysBoostSmart = true -- Always boost on straightaways for max growth sp
 local smartTurnBrake = true -- Release boost during sharp close-range turns so we NEVER orbit targets!
 local antiCornerRing = true -- Use Arena-Ring Rollout Evasion so giant pursuers cannot herd you into corners
 local avoidCornerTraps = true -- Reject targets deeper toward a wall/corner than a nearby giant threat
+local autoLogRounds = true -- Append every completed round + 10s death black-box replay to MergeIO_Logs/rounds.json
 local snakeAggression = 7 -- 1..10 hunt preference for high-tier prey snakes
 local sizePriority = 8 -- 1..10 prioritizes largest cubes/snakes over smaller ones
-local fleeRadius = 95 -- Base surface-to-surface gap (studs) to trigger evasion
+local fleeRadius = 95 -- Base surface-to-surface gap (studs) to trigger evasion (scales up automatically at mega-sizes!)
 local scanRadius = 420 -- Max floor cube scan radius
 
 local currentTarget = nil
 local currentTargetIsSnake = false
+local currentTargetKind = "none"
 local currentHeading = nil
 local prevHeadPos = nil
 local prevHeadT = 0
 local mySpeed = 75
 local targetDebugText = "Target: idle"
+local lastExactRatio = 0
 
 -- Flee state, hysteresis & arena-ring orbit commitment
 local isFleeingState = false
 local fleeLockUntil = 0
 local lastFleeDir = nil
-local orbitSign = 0 -- +1 = CCW around open center, -1 = CW around open center
+local orbitSign = 0
 
 -- Anti-circle & unreachable-target tracking
 local unreachableTargets = setmetatable({}, { __mode = "k" }) -- [part] = expireTime
@@ -330,11 +377,69 @@ for i = 0, 7 do
 	RAYS_8[i + 1] = { x = math.cos(a), z = math.sin(a) }
 end
 
--- Rollout timestamps (5 steps over 0.95s)
-local ROLLOUT_T = { 0.14, 0.28, 0.46, 0.68, 0.95 }
+-- 6-step rollout over 1.00s (shorter gaps prevent fast 1T+ snakes from tunneling through internal blocks!)
+local ROLLOUT_T = { 0.12, 0.25, 0.40, 0.58, 0.78, 1.00 }
 
 -- =========================================================
--- WALL RAYCASTING & DYNAMIC LONG-RANGE ARENA GEOMETRY
+-- TRUE OUTER ARENA BOUNDS (Immune to Internal Grey Obstacle Hallucinations!)
+-- =========================================================
+local trueBounds = {
+	valid = false,
+	minX = 1e9,
+	maxX = -1e9,
+	minZ = 1e9,
+	maxZ = -1e9,
+	lastScanT = 0,
+}
+
+local function updateTrueArenaBounds(me)
+	local now = os.clock()
+	if trueBounds.valid and (now - trueBounds.lastScanT) < 1.5 then
+		return
+	end
+	local v = view()
+	if not v then
+		return
+	end
+	trueBounds.lastScanT = now
+
+	local minX, maxX = trueBounds.minX, trueBounds.maxX
+	local minZ, maxZ = trueBounds.minZ, trueBounds.maxZ
+	local count = 0
+
+	for _, c in ipairs(v:GetChildren()) do
+		if c.Name == "Cube" and c:IsA("BasePart") then
+			local p = c.Position
+			if p.Y > -500 and p.Y < 80 then
+				if p.X < minX then minX = p.X end
+				if p.X > maxX then maxX = p.X end
+				if p.Z < minZ then minZ = p.Z end
+				if p.Z > maxZ then maxZ = p.Z end
+				count = count + 1
+			end
+		end
+	end
+
+	if me and me.Parent then
+		local mp = me.Position
+		if mp.X < minX then minX = mp.X end
+		if mp.X > maxX then maxX = mp.X end
+		if mp.Z < minZ then minZ = mp.Z end
+		if mp.Z > maxZ then maxZ = mp.Z end
+	end
+
+	-- Expand bounds monotonically as more of the arena is observed (with small 18-stud margin to outer wall)
+	if count >= 12 and (maxX - minX) >= 240 and (maxZ - minZ) >= 240 then
+		trueBounds.minX = minX
+		trueBounds.maxX = maxX
+		trueBounds.minZ = minZ
+		trueBounds.maxZ = maxZ
+		trueBounds.valid = true
+	end
+end
+
+-- =========================================================
+-- WALL RAYCASTING & DYNAMIC ARENA GEOMETRY
 -- =========================================================
 local function isPointBlocked(w, x, z, half)
 	if not w then
@@ -350,7 +455,7 @@ local function isSegmentBlockedByWall(w, ax, az, bx, bz, half, stopEarly)
 	end
 	local dx, dz = bx - ax, bz - az
 	local dist = math.sqrt(dx * dx + dz * dz)
-	local maxCheck = math.min(dist - (stopEarly or 0), 210)
+	local maxCheck = math.min(dist - (stopEarly or 0), 220)
 	if maxCheck <= 4 then
 		return false
 	end
@@ -373,7 +478,7 @@ local function wallClearance(w, x, z, dir, half, maxDist)
 	if not w then
 		return maxDist
 	end
-	local step = math.max(5, half * 1.05)
+	local step = math.max(5, half * 0.95)
 	local d = step
 	while d <= maxDist do
 		if isPointBlocked(w, x + dir.X * d, z + dir.Z * d, half) then
@@ -384,12 +489,11 @@ local function wallClearance(w, x, z, dir, half, maxDist)
 	return maxDist
 end
 
--- Fast long-range raycast (fine 10-stud steps near player, coarse 36-stud steps far out)
 local function wallClearanceLong(w, x, z, rx, rz, half, maxDist)
 	if not w then
 		return maxDist
 	end
-	local fineEnd = math.min(80, maxDist)
+	local fineEnd = math.min(90, maxDist)
 	local d = 10
 	while d <= fineEnd do
 		if isPointBlocked(w, x + rx * d, z + rz * d, half) then
@@ -400,19 +504,20 @@ local function wallClearanceLong(w, x, z, rx, rz, half, maxDist)
 	if maxDist <= fineEnd then
 		return maxDist
 	end
-	d = fineEnd + 36
+	d = fineEnd + 32
 	while d <= maxDist do
 		if isPointBlocked(w, x + rx * d, z + rz * d, half) then
-			return math.max(fineEnd, d - 36)
+			return math.max(fineEnd, d - 32)
 		end
-		d = d + 36
+		d = d + 32
 	end
 	return maxDist
 end
 
--- Cached dynamic arena bounds & openness (works on any map shape without hardcoded coordinates)
 local arenaCache = { t = 0, x = 0, z = 0, data = nil }
-local function getArenaGeometry(w, mpX, mpZ, myHalf)
+local function getArenaGeometry(w, mpX, mpZ, myHalf, me)
+	updateTrueArenaBounds(me)
+
 	local now = os.clock()
 	if arenaCache.data and (now - arenaCache.t) < 0.10 then
 		local movedSq = (mpX - arenaCache.x) ^ 2 + (mpZ - arenaCache.z) ^ 2
@@ -421,36 +526,55 @@ local function getArenaGeometry(w, mpX, mpZ, myHalf)
 		end
 	end
 
-	local probeMax = 680
-	-- Cardinal rays: index 1 = (+1, 0), 3 = (0, +1), 5 = (-1, 0), 7 = (0, -1)
+	-- Local obstacle openness (8 rays out to 260 studs catches nearby internal grey blocks too)
+	local probeMax = trueBounds.valid and 260 or 680
 	local clr = {}
 	local ox, oz = 0, 0
-	local minWall = probeMax
+	local minLocalWall = probeMax
 	for i = 1, 8 do
 		local r = RAYS_8[i]
 		local c = wallClearanceLong(w, mpX, mpZ, r.x, r.z, myHalf, probeMax)
 		clr[i] = c
 		ox = ox + r.x * c
 		oz = oz + r.z * c
-		if c < minWall then
-			minWall = c
+		if c < minLocalWall then
+			minLocalWall = c
 		end
 	end
 
-	local cPX, cPZ, cNX, cNZ = clr[1], clr[3], clr[5], clr[7]
-	local cxEst = mpX + (cPX - cNX) * 0.5
-	local czEst = mpZ + (cPZ - cNZ) * 0.5
-	local arenaHX = math.max(140, (cPX + cNX) * 0.5)
-	local arenaHZ = math.max(140, (cPZ + cNZ) * 0.5)
+	local cxEst, czEst, arenaHX, arenaHZ
+	if trueBounds.valid then
+		-- True outer arena rectangle from all observed cubes (NEVER fooled by an internal grey block!)
+		local pad = 16
+		cxEst = (trueBounds.minX + trueBounds.maxX) * 0.5
+		czEst = (trueBounds.minZ + trueBounds.maxZ) * 0.5
+		arenaHX = math.max(150, (trueBounds.maxX - trueBounds.minX) * 0.5 + pad)
+		arenaHZ = math.max(150, (trueBounds.maxZ - trueBounds.minZ) * 0.5 + pad)
+	else
+		local cPX, cPZ, cNX, cNZ = clr[1], clr[3], clr[5], clr[7]
+		cxEst = mpX + (cPX - cNX) * 0.5
+		czEst = mpZ + (cPZ - cNZ) * 0.5
+		arenaHX = math.max(150, (cPX + cNX) * 0.5)
+		arenaHZ = math.max(150, (cPZ + cNZ) * 0.5)
+	end
 
+	local dwx = math.max(0, arenaHX - math.abs(mpX - cxEst))
+	local dwz = math.max(0, arenaHZ - math.abs(mpZ - czEst))
+	local minOuterWall = math.min(dwx, dwz)
+	local cornerRoom = dwx + dwz
+
+	-- Blend true-center pull with local obstacle-openness direction
+	local toCX, toCZ = cxEst - mpX, czEst - mpZ
+	local toCMag = math.sqrt(toCX * toCX + toCZ * toCZ)
+	if toCMag > 1 then
+		ox = ox + (toCX / toCMag) * 220
+		oz = oz + (toCZ / toCMag) * 220
+	end
 	local openMag = math.sqrt(ox * ox + oz * oz)
 	local openUX = openMag > 1 and (ox / openMag) or 0
 	local openUZ = openMag > 1 and (oz / openMag) or 0
 
-	-- Corner pressure: small in open center, approaches 1.0 when pushed near walls/corners
-	local minAxisWall = math.min(math.min(cPX, cNX), math.min(cPZ, cNZ))
-	local cornerRoom = math.min(cPX, cNX) + math.min(cPZ, cNZ)
-	local wallPressure = math.clamp((260 - math.min(minWall, minAxisWall)) / 200, 0, 1)
+	local wallPressure = math.clamp((260 - math.min(minOuterWall, minLocalWall)) / 200, 0, 1)
 
 	local data = {
 		cx = cxEst,
@@ -460,17 +584,445 @@ local function getArenaGeometry(w, mpX, mpZ, myHalf)
 		openUX = openUX,
 		openUZ = openUZ,
 		openMag = openMag,
-		minWall = minWall,
-		minAxisWall = minAxisWall,
+		minWall = minOuterWall,
+		minLocalWall = minLocalWall,
 		cornerRoom = cornerRoom,
 		wallPressure = wallPressure,
+		fromTrueBounds = trueBounds.valid,
 	}
 	arenaCache = { t = now, x = mpX, z = mpZ, data = data }
 	return data
 end
 
 -- =========================================================
--- SANITIZED VELOCITY TRACKER (Rejects spawn/teleport/stream spikes)
+-- BLACK-BOX FLIGHT RECORDER & PERSISTENT JSON ROUND LOGGER
+-- =========================================================
+local fsSupported = (type(writefile) == "function" and type(readfile) == "function")
+local logStatusText = fsSupported and ("Log: ready (" .. CONFIG.LOG_FILE .. ")") or "Log: memory/clipboard only"
+local loggedRoundsCount = 0
+local inMemoryRounds = {}
+local activeRound = nil
+
+local function getCurrentLevelNum()
+	local ok, txt = pcall(function()
+		return MS.HudScreen.Top.Level.Text
+	end)
+	if ok and type(txt) == "string" then
+		return tonumber(txt:match("%d+")) or 0
+	end
+	return 0
+end
+
+local function readKillerNameFromUI()
+	local ok, found = pcall(function()
+		for _, desc in ipairs(MS:GetDescendants()) do
+			if desc:IsA("TextLabel") and desc.Visible then
+				local txt = desc.Text
+				if type(txt) == "string" and txt:find("cut your head") then
+					local name = txt:match("^%s*(.-)%s+cut your head")
+					if name and name ~= "" then
+						return name
+					end
+				end
+			end
+		end
+		return nil
+	end)
+	return ok and found or nil
+end
+
+local function loadStoredLogStore()
+	local store = {
+		schemaVersion = "1.0",
+		scriptVersion = CONFIG.SCRIPT_VERSION,
+		rounds = inMemoryRounds,
+	}
+	if fsSupported then
+		local okExists, exists = pcall(function()
+			return type(isfile) == "function" and isfile(CONFIG.LOG_FILE)
+		end)
+		if okExists and exists then
+			local okRead, raw = pcall(readfile, CONFIG.LOG_FILE)
+			if okRead and type(raw) == "string" and #raw > 2 then
+				local okDec, parsed = pcall(function()
+					return HttpService:JSONDecode(raw)
+				end)
+				if okDec and type(parsed) == "table" and type(parsed.rounds) == "table" then
+					store = parsed
+					store.scriptVersion = CONFIG.SCRIPT_VERSION
+					inMemoryRounds = store.rounds
+				end
+			end
+		end
+	end
+	loggedRoundsCount = #store.rounds
+	return store
+end
+
+local function persistLogStore(store)
+	while #store.rounds > CONFIG.MAX_STORED_ROUNDS do
+		table.remove(store.rounds, 1)
+	end
+	inMemoryRounds = store.rounds
+	loggedRoundsCount = #store.rounds
+
+	if not fsSupported then
+		logStatusText = ("Rounds: %d (memory — tap Copy JSON)"):format(loggedRoundsCount)
+		return false
+	end
+
+	local okSave = pcall(function()
+		if type(isfolder) == "function" and type(makefolder) == "function" then
+			if not isfolder(CONFIG.LOG_FOLDER) then
+				makefolder(CONFIG.LOG_FOLDER)
+			end
+		end
+		local encoded = HttpService:JSONEncode(store)
+		writefile(CONFIG.LOG_FILE, encoded)
+	end)
+
+	if okSave then
+		logStatusText = ("Rounds: %d | Saved to %s"):format(loggedRoundsCount, CONFIG.LOG_FILE)
+		return true
+	else
+		logStatusText = ("Rounds: %d (write err — use Copy JSON)"):format(loggedRoundsCount)
+		return false
+	end
+end
+
+-- Initialize existing round count on load
+pcall(function()
+	local st = loadStoredLogStore()
+	if fsSupported then
+		logStatusText = ("Rounds: %d | File: %s"):format(#st.rounds, CONFIG.LOG_FILE)
+	end
+end)
+
+local function beginNewRound(me)
+	local now = os.clock()
+	local ex = readExactCubeValue(me, true)
+	activeRound = {
+		startedClock = now,
+		startedIso = os.date("!%Y-%m-%dT%H:%M:%SZ"),
+		snakeModel = me.Parent,
+		startSizeX = me.Size.X,
+		peakSizeX = me.Size.X,
+		endSizeX = me.Size.X,
+		startVal = ex,
+		peakVal = ex or 0,
+		endVal = ex,
+		startLevel = getCurrentLevelNum(),
+		endLevel = getCurrentLevelNum(),
+		lastSampleT = 0,
+		lastStepClock = now,
+		lastPos = { x = me.Position.X, z = me.Position.Z },
+		lastArena = nil,
+		lastThreats = {},
+		replay = {},
+		stats = {
+			huntingSec = 0,
+			farmingSec = 0,
+			ringEvadeSec = 0,
+			emergencySec = 0,
+			turningSec = 0,
+			cruisingSec = 0,
+			antiCircleSec = 0,
+			antiCircleCount = 0,
+			stalledDrops = 0,
+			estimatedKills = 0,
+			snakeLocks = 0,
+			cubeLocks = 0,
+			maxSpeedObserved = 0,
+			maxThreatSpeedObserved = 0,
+		},
+		prevTargetPart = nil,
+		prevTargetWasSnake = false,
+		prevTargetDist = 1e9,
+	}
+end
+
+local function recordRoundTick(me, modeName, wantBoost, escDir, target, targetDist, arena, threatHeads, threatSnakes)
+	if not activeRound then
+		return
+	end
+	local now = os.clock()
+	local dt = math.clamp(now - activeRound.lastStepClock, 0, 0.25)
+	activeRound.lastStepClock = now
+
+	local sx = me.Size.X
+	local ex = readExactCubeValue(me, true)
+	activeRound.endSizeX = sx
+	if sx > activeRound.peakSizeX then
+		activeRound.peakSizeX = sx
+	end
+	if ex then
+		activeRound.endVal = ex
+		if ex > activeRound.peakVal then
+			activeRound.peakVal = ex
+		end
+	end
+	activeRound.lastPos = { x = me.Position.X, z = me.Position.Z }
+	if arena then
+		activeRound.lastArena = arena
+	end
+
+	local st = activeRound.stats
+	if mySpeed > st.maxSpeedObserved then
+		st.maxSpeedObserved = mySpeed
+	end
+	for _, th in ipairs(threatHeads) do
+		if th.spd > st.maxThreatSpeedObserved then
+			st.maxThreatSpeedObserved = th.spd
+		end
+	end
+
+	if modeName == "EMERGENCY" then
+		st.emergencySec = st.emergencySec + dt
+	elseif modeName == "RING-EVADE" or modeName == "JUKING" then
+		st.ringEvadeSec = st.ringEvadeSec + dt
+	elseif modeName == "ANTI-CIRCLE" then
+		st.antiCircleSec = st.antiCircleSec + dt
+	elseif modeName == "TURN" then
+		st.turningSec = st.turningSec + dt
+	elseif modeName == "HUNT" then
+		st.huntingSec = st.huntingSec + dt
+	elseif modeName == "CUBE" then
+		st.farmingSec = st.farmingSec + dt
+	else
+		st.cruisingSec = st.cruisingSec + dt
+	end
+
+	-- Track target switches & estimated snake kills (prey head disappeared while within 45 studs)
+	if target ~= activeRound.prevTargetPart then
+		if activeRound.prevTargetWasSnake and activeRound.prevTargetPart and not activeRound.prevTargetPart.Parent and activeRound.prevTargetDist < 48 then
+			st.estimatedKills = st.estimatedKills + 1
+		end
+		if target then
+			if currentTargetIsSnake then
+				st.snakeLocks = st.snakeLocks + 1
+			else
+				st.cubeLocks = st.cubeLocks + 1
+			end
+		end
+		activeRound.prevTargetPart = target
+		activeRound.prevTargetWasSnake = currentTargetIsSnake
+	end
+	activeRound.prevTargetDist = targetDist or 1e9
+
+	-- Sample black-box flight recorder at 4 Hz (every 0.25s)
+	if now - activeRound.lastSampleT < 0.25 then
+		return
+	end
+	activeRound.lastSampleT = now
+
+	-- Snapshot top 2 closest threat heads + closest threat body gap
+	local sortedTh = {}
+	for _, th in ipairs(threatHeads) do
+		if th.gap < 340 then
+			sortedTh[#sortedTh + 1] = th
+		end
+	end
+	table.sort(sortedTh, function(a, b)
+		return a.gap < b.gap
+	end)
+
+	local topThreats = {}
+	for i = 1, math.min(2, #sortedTh) do
+		local th = sortedTh[i]
+		topThreats[#topThreats + 1] = {
+			x = round1(th.x),
+			z = round1(th.z),
+			vx = round1(th.vx),
+			vz = round1(th.vz),
+			spd = round1(th.spd),
+			sz = round2(th.sz),
+			val = th.exact and formatShort(th.exact) or nil,
+			gap = round1(th.gap),
+			effGap = round1(th.effGap),
+			closing = round1(th.closing),
+		}
+	end
+	activeRound.lastThreats = topThreats
+
+	local minBodyGap = 999
+	for _, sn in ipairs(threatSnakes) do
+		if sn.minGap < minBodyGap then
+			minBodyGap = sn.minGap
+		end
+	end
+
+	local fwdWall = arena and wallClearanceLong(
+		genv.MERGE_WORLD,
+		me.Position.X,
+		me.Position.Z,
+		currentHeading and currentHeading.X or 1,
+		currentHeading and currentHeading.Z or 0,
+		sx * 0.5 + 1.5,
+		260
+	) or 260
+
+	local frame = {
+		clock = now,
+		x = round1(me.Position.X),
+		z = round1(me.Position.Z),
+		hx = currentHeading and round2(currentHeading.X) or 0,
+		hz = currentHeading and round2(currentHeading.Z) or 0,
+		spd = round1(mySpeed),
+		sz = round2(sx),
+		val = ex and formatShort(ex) or nil,
+		mode = modeName,
+		boost = wantBoost == true,
+		escDeg = escDir and math.floor(math.deg(math.atan2(escDir.Z, escDir.X)) + 0.5) or nil,
+		wallMin = arena and round1(arena.minWall) or -1,
+		localWall = arena and round1(arena.minLocalWall) or -1,
+		fwdWall = round1(fwdWall),
+		cornerRoom = arena and round1(arena.cornerRoom) or -1,
+		tKind = currentTargetKind,
+		tDist = targetDist and round1(targetDist) or nil,
+		bodyGap = minBodyGap < 900 and round1(minBodyGap) or nil,
+		threats = topThreats,
+	}
+
+	local rep = activeRound.replay
+	rep[#rep + 1] = frame
+	if #rep > CONFIG.REPLAY_BUFFER_LEN then
+		table.remove(rep, 1)
+	end
+end
+
+local function finalizeAndSaveRound(reason, forceImmediate)
+	if not activeRound then
+		return nil
+	end
+	local r = activeRound
+	activeRound = nil
+
+	local endClock = os.clock()
+	local duration = endClock - r.startedClock
+	if not forceImmediate and duration < 3 then
+		return nil
+	end
+
+	-- Briefly wait for death UI banner ("<Killer> cut your head..") to appear if we died
+	local killerName = nil
+	if reason == "killed" and not forceImmediate then
+		for _ = 1, 5 do
+			killerName = readKillerNameFromUI()
+			if killerName then
+				break
+			end
+			task.wait(0.1)
+		end
+	else
+		killerName = readKillerNameFromUI()
+	end
+
+	local killerThreat = r.lastThreats and r.lastThreats[1] or nil
+	local endLvl = getCurrentLevelNum()
+
+	-- Convert absolute frame clocks into clean relative seconds before death (e.g. -9.75 .. 0.0)
+	local replayOut = {}
+	for _, fr in ipairs(r.replay) do
+		local copy = {}
+		for k, v in pairs(fr) do
+			if k ~= "clock" then
+				copy[k] = v
+			end
+		end
+		copy.t = round2(fr.clock - endClock)
+		replayOut[#replayOut + 1] = copy
+	end
+
+	local arenaSnap = nil
+	if trueBounds.valid then
+		arenaSnap = {
+			minX = round1(trueBounds.minX),
+			maxX = round1(trueBounds.maxX),
+			minZ = round1(trueBounds.minZ),
+			maxZ = round1(trueBounds.maxZ),
+		}
+	end
+
+	local st = r.stats
+	local store = loadStoredLogStore()
+	local nextId = (#store.rounds > 0 and (store.rounds[#store.rounds].roundId or #store.rounds) or 0) + 1
+
+	local record = {
+		roundId = nextId,
+		scriptVersion = CONFIG.SCRIPT_VERSION,
+		startedAt = r.startedIso,
+		endedAt = os.date("!%Y-%m-%dT%H:%M:%SZ"),
+		durationSec = round1(duration),
+		startSizeX = round2(r.startSizeX),
+		peakSizeX = round2(r.peakSizeX),
+		endSizeX = round2(r.endSizeX),
+		peakVal = r.peakVal > 0 and r.peakVal or nil,
+		peakValText = r.peakVal > 0 and formatShort(r.peakVal) or ("sz " .. round2(r.peakSizeX)),
+		startLevel = r.startLevel,
+		endLevel = endLvl,
+		death = {
+			reason = reason or "ended",
+			killerName = killerName,
+			killerSizeX = killerThreat and killerThreat.sz or nil,
+			killerValText = killerThreat and killerThreat.val or nil,
+			killerGapLastFrame = killerThreat and killerThreat.gap or nil,
+			killerSpeedLastFrame = killerThreat and killerThreat.spd or nil,
+			pos = { x = round1(r.lastPos.x), z = round1(r.lastPos.z) },
+			outerWallDist = r.lastArena and round1(r.lastArena.minWall) or nil,
+			localWallDist = r.lastArena and round1(r.lastArena.minLocalWall) or nil,
+			cornerRoom = r.lastArena and round1(r.lastArena.cornerRoom) or nil,
+			arenaBounds = arenaSnap,
+		},
+		settings = {
+			smartAutoPlay = godFarm,
+			huntSnakes = huntSnakes,
+			snipeBigTails = snipeBigTails,
+			alwaysBoostSmart = alwaysBoostSmart,
+			smartTurnBrake = smartTurnBrake,
+			antiCornerRing = antiCornerRing,
+			avoidCornerTraps = avoidCornerTraps,
+			snakeAggression = snakeAggression,
+			sizePriority = sizePriority,
+			fleeRadius = fleeRadius,
+			scanRadius = scanRadius,
+		},
+		stats = {
+			huntingSec = round1(st.huntingSec),
+			farmingSec = round1(st.farmingSec),
+			ringEvadeSec = round1(st.ringEvadeSec),
+			emergencySec = round1(st.emergencySec),
+			turningSec = round1(st.turningSec),
+			cruisingSec = round1(st.cruisingSec),
+			antiCircleSec = round1(st.antiCircleSec),
+			antiCircleCount = st.antiCircleCount,
+			stalledDrops = st.stalledDrops,
+			estimatedKills = st.estimatedKills,
+			snakeLocks = st.snakeLocks,
+			cubeLocks = st.cubeLocks,
+			maxSpeedObserved = round1(st.maxSpeedObserved),
+			maxThreatSpeedObserved = round1(st.maxThreatSpeedObserved),
+			exactValueRatio = round2(lastExactRatio),
+		},
+		deathReplay = replayOut,
+	}
+
+	store.rounds[#store.rounds + 1] = record
+	local savedToFile = persistLogStore(store)
+
+	N(
+		"Round #" .. nextId .. " Logged",
+		("%s | %.0fs%s | %s"):format(
+			record.peakValText,
+			duration,
+			killerName and (" | Killed by " .. killerName) or "",
+			savedToFile and CONFIG.LOG_FILE or "saved in memory"
+		)
+	)
+	return record
+end
+
+-- =========================================================
+-- SANITIZED VELOCITY TRACKER (Mega-Snake Speed Safe: up to 280 studs/s!)
 -- =========================================================
 local function updateSegmentVelocity(p, now)
 	local pp = p.Position
@@ -480,15 +1032,17 @@ local function updateSegmentVelocity(p, now)
 	if prev then
 		local dt = now - prev.t
 		local jumpDist = math.sqrt((px - prev.x) ^ 2 + (pz - prev.z) ^ 2)
-		if dt > 0.015 and dt < 0.45 and jumpDist <= 38 then
+		-- Scale jump filter with dt so 200+ studs/s Level 55+ mega-snakes NEVER have their velocity wiped on 30fps frames!
+		local maxJump = math.max(48, dt * 310)
+		if dt > 0.015 and dt < 0.45 and jumpDist <= maxJump then
 			local ivx = (px - prev.x) / dt
 			local ivz = (pz - prev.z) / dt
 			local spd = math.sqrt(ivx * ivx + ivz * ivz)
-			if spd <= 165 then
+			if spd <= 280 then
 				samples = math.min((prev.samples or 1) + 1, 10)
 				if samples >= 2 then
-					vx = prev.vx * 0.45 + ivx * 0.55
-					vz = prev.vz * 0.45 + ivz * 0.55
+					vx = prev.vx * 0.40 + ivx * 0.60
+					vz = prev.vz * 0.40 + ivz * 0.60
 				end
 			else
 				samples = 1
@@ -504,7 +1058,6 @@ local function updateSegmentVelocity(p, now)
 	return px, pz, vx, vz
 end
 
--- Collect our own snake's upper neck segments (for neck/tail-clip awareness)
 local function getMyNeckSegments(me)
 	local neck = {}
 	local snakeModel = me and me.Parent
@@ -517,7 +1070,6 @@ local function getMyNeckSegments(me)
 			others[#others + 1] = p
 		end
 	end
-	-- Keep the 2 largest segments directly behind our head
 	table.sort(others, function(a, b)
 		return a.Size.X > b.Size.X
 	end)
@@ -529,7 +1081,7 @@ local function getMyNeckSegments(me)
 end
 
 -- =========================================================
--- REAL-TIME SNAKE CLASSIFIER (Zero Offscreen False Flee + Neck Clip Guard)
+-- REAL-TIME SNAKE CLASSIFIER (Mega-Size Scaled Margins + Zero Ghost Flee)
 -- =========================================================
 local function analyzeSnakes(me)
 	local v = view()
@@ -548,10 +1100,14 @@ local function analyzeSnakes(me)
 	local myExact = readExactCubeValue(me, true)
 	local myNeck = getMyNeckSegments(me)
 
+	-- Automatically scale evasion buffer when both snakes are mega-sized (e.g., 1T vs 70.4T)
+	local megaScale = math.max(0, mySize - 6.5) * 3.8
+	local effBaseFlee = fleeRadius + megaScale
+	local hardMaxTriggerGap = effBaseFlee + 105
+	local hardMaxConeGap = effBaseFlee + 95
+
 	local threatSizeFloor = mySize * 0.998
 	local preySizeCeiling = mySize * 0.995
-	local hardMaxTriggerGap = fleeRadius + 90
-	local hardMaxConeGap = fleeRadius + 80
 
 	local threatSnakes = {}
 	local threatHeads = {}
@@ -620,7 +1176,7 @@ local function analyzeSnakes(me)
 						local dist = math.sqrt(dx * dx + dz * dz)
 						local gap = dist - (myHalf + seg.half)
 
-						local lead = isHead and 0.55 or 0.20
+						local lead = isHead and 0.60 or 0.22
 						local fx, fz = seg.x + seg.vx * lead, seg.z + seg.vz * lead
 						local fdx, fdz = mpX - fx, mpZ - fz
 						local fGap = math.sqrt(fdx * fdx + fdz * fdz) - (myHalf + seg.half)
@@ -645,26 +1201,25 @@ local function analyzeSnakes(me)
 
 						if isHead then
 							local sizeRatio = seg.sz / math.max(mySize, 0.1)
-							local giantBonus = sizeRatio > 1.08 and math.min(40, (sizeRatio - 1.0) * 75) or 0
-							local closingBonus = math.clamp(closingSpeed * 0.55, 0, 60)
-							local triggerGap = fleeRadius + giantBonus + closingBonus
+							local giantBonus = sizeRatio > 1.06 and math.min(55, (sizeRatio - 1.0) * 95) or 0
+							local closingBonus = math.clamp(closingSpeed * 0.58, 0, 80)
+							local triggerGap = effBaseFlee + giantBonus + closingBonus
 
 							local inForwardCone = false
 							if seg.spd > 20 and closingSpeed > 15 and gap <= hardMaxConeGap then
-								local endX, endZ = seg.x + seg.vx * 1.35, seg.z + seg.vz * 1.35
+								local endX, endZ = seg.x + seg.vx * 1.40, seg.z + seg.vz * 1.40
 								local coneDist, coneT = pointToSegDistXZ(seg.x, seg.z, endX, endZ, mpX, mpZ)
-								if coneT > 0.02 and coneDist < (myHalf + seg.half + 50) then
+								if coneT > 0.02 and coneDist < (myHalf + seg.half + 54) then
 									inForwardCone = true
 								end
 							end
 
-							-- Neck/tail-clip guard: trigger evasion if a threat head is about to slice our top 2 body segments
 							local neckDanger = false
 							if gap <= hardMaxTriggerGap then
 								for _, ns in ipairs(myNeck) do
 									local ng1 = math.sqrt((ns.x - seg.x) ^ 2 + (ns.z - seg.z) ^ 2) - (ns.half + seg.half)
 									local ng2 = math.sqrt((ns.x - fx) ^ 2 + (ns.z - fz) ^ 2) - (ns.half + seg.half)
-									if math.min(ng1, ng2) < 30 then
+									if math.min(ng1, ng2) < (30 + myHalf * 0.6) then
 										neckDanger = true
 										break
 									end
@@ -680,16 +1235,16 @@ local function analyzeSnakes(me)
 								rawDanger = true
 								clearOfDanger = false
 								activeThreatCount = activeThreatCount + 1
-							elseif gap <= hardMaxTriggerGap + 20 and (effGap < triggerGap + 20 or inForwardCone) then
+							elseif gap <= hardMaxTriggerGap + 22 and (effGap < triggerGap + 22 or inForwardCone) then
 								clearOfDanger = false
 							end
 						else
-							local bodyTrigger = math.min(fleeRadius * 0.58, 72) + math.clamp(closingSpeed * 0.25, 0, 20)
+							local bodyTrigger = math.min(effBaseFlee * 0.58, 84) + math.clamp(closingSpeed * 0.25, 0, 24)
 							threatBodySegs[#threatBodySegs + 1] = seg
-							if gap <= 95 and effGap < bodyTrigger then
+							if gap <= 110 and effGap < bodyTrigger then
 								rawDanger = true
 								clearOfDanger = false
-							elseif gap <= 112 and effGap < bodyTrigger + 16 then
+							elseif gap <= 128 and effGap < bodyTrigger + 18 then
 								clearOfDanger = false
 							end
 						end
@@ -723,8 +1278,7 @@ local function analyzeSnakes(me)
 		end
 	end
 
-	-- Instant cancel if no real threat is within hardMaxTriggerGap + 22
-	if closestRealGap > hardMaxTriggerGap + 22 then
+	if closestRealGap > hardMaxTriggerGap + 24 then
 		isFleeingState = false
 		lastFleeDir = nil
 		orbitSign = 0
@@ -742,21 +1296,24 @@ local function analyzeSnakes(me)
 end
 
 -- =========================================================
--- v8.0 ANTI-CORNER MULTI-STEP ROLLOUT + ARENA-RING ORBITAL EVASION
+-- v9.0 ANTI-CORNER 6-STEP ROLLOUT + INTERNAL OBSTACLE GUARD + ARENA-RING EVASION
 -- =========================================================
-local function pickBestEscapeDirRollout(me, threatSnakes, threatHeads)
+local function pickBestEscapeDirRollout(me, threatSnakes, threatHeads, arena)
 	local w = genv.MERGE_WORLD
 	local mp = me.Position
 	local mpX, mpZ = mp.X, mp.Z
-	local myHalf = me.Size.X * 0.5 + 1.5
-	local arena = getArenaGeometry(w, mpX, mpZ, myHalf)
+	local mySize = me.Size.X
+	local myHalf = mySize * 0.5 + 1.8
+	arena = arena or getArenaGeometry(w, mpX, mpZ, myHalf, me)
 
-	-- Gather active nearby threat heads (typically 1-2) and close body segments once
+	local megaScale = math.max(0, mySize - 6.5) * 3.8
+	local effBaseFlee = fleeRadius + megaScale
+
 	local activeHeads = {}
 	local primaryHead = nil
 	local primaryGap = 1e9
 	for _, th in ipairs(threatHeads) do
-		if th.gap < fleeRadius + 165 then
+		if th.gap < effBaseFlee + 185 then
 			activeHeads[#activeHeads + 1] = {
 				x = th.x,
 				z = th.z,
@@ -773,17 +1330,17 @@ local function pickBestEscapeDirRollout(me, threatSnakes, threatHeads)
 
 	local closeBodies = {}
 	for _, sn in ipairs(threatSnakes) do
-		if sn.minGap < fleeRadius + 120 then
+		if sn.minGap < effBaseFlee + 135 then
 			for _, b in ipairs(sn.bodySegs) do
 				local bdx, bdz = b.x - mpX, b.z - mpZ
-				if (bdx * bdx + bdz * bdz) < (220 * 220) then
+				if (bdx * bdx + bdz * bdz) < (250 * 250) then
 					closeBodies[#closeBodies + 1] = b
 				end
 			end
 		end
 	end
 
-	-- Compute Arena-Ring Orbital escape vector (CW or CCW around open arena center, moving AWAY from primary threat!)
+	-- Compute Arena-Ring Orbital escape vector around TRUE arena center (immune to internal grey blocks!)
 	local ringUX, ringUZ = arena.openUX, arena.openUZ
 	if primaryHead then
 		local awayX, awayZ = mpX - primaryHead.x, mpZ - primaryHead.z
@@ -805,7 +1362,6 @@ local function pickBestEscapeDirRollout(me, threatSnakes, threatHeads)
 
 			local ccwScore = (ccwX * awayUX + ccwZ * awayUZ) + 0.28 * (ccwX * hx + ccwZ * hz)
 			local cwScore = (cwX * awayUX + cwZ * awayUZ) + 0.28 * (cwX * hx + cwZ * hz)
-			-- Smooth orbit-side commitment so we don't flip CW/CCW mid-corner
 			if orbitSign == 1 then
 				ccwScore = ccwScore + 0.22
 			elseif orbitSign == -1 then
@@ -821,7 +1377,6 @@ local function pickBestEscapeDirRollout(me, threatSnakes, threatHeads)
 				orbitSign = -1
 			end
 
-			-- Pull strongly inward when outside safe ring radius, allow gentle drift inside
 			local radPull = math.clamp((rOpt - rLen) / 125, -0.88, 0.35)
 			local rxSum = tanX + rUX * radPull + arena.openUX * (arena.wallPressure * 0.25)
 			local rzSum = tanZ + rUZ * radPull + arena.openUZ * (arena.wallPressure * 0.25)
@@ -840,16 +1395,18 @@ local function pickBestEscapeDirRollout(me, threatSnakes, threatHeads)
 	end
 
 	local myAng = currentHeading and math.atan2(currentHeading.Z, currentHeading.X) or math.atan2(ringUZ, ringUX)
-	local simSpeed = math.clamp(mySpeed, 62, 140)
-	local myTurnRate = 3.5 -- rad/s conservative snake agility
-	local threatTurnRate = 2.75 -- rad/s conservative pursuing giant turn rate
+	-- Uncap high-level boost speed up to 240 studs/s and scale turn rate gently for giant 1T+ heads
+	local simSpeed = math.clamp(mySpeed, 62, 240)
+	local myTurnRate = math.clamp(3.65 - math.max(0, mySize - 6.0) * 0.08, 2.55, 3.65)
+	local threatTurnRate = 2.75
+	local safeGapGate = 20 + math.max(0, mySize - 6.5) * 1.1
 
 	local safeBestScore = -1e18
 	local safeBestDir = nil
 	local fbBestScore = -1e18
 	local fbBestDir = lastFleeDir or currentHeading or RAYS_24[1]
 
-	-- Evaluate all 24 compass rays via 5-step curved collision rollout (0.95s lookahead)
+	-- 6-step curved collision rollout with midpoint obstacle checks (zero tunneling through grey blocks!)
 	for i = 1, 24 do
 		local ray = RAYS_24[i]
 		local rx, rz = ray.X, ray.Z
@@ -863,7 +1420,6 @@ local function pickBestEscapeDirRollout(me, threatSnakes, threatHeads)
 		local endAlignSum = 0
 		local endAlignCount = 0
 
-		-- Local mutable threat head states for this ray rollout
 		local thCount = #activeHeads
 		local hxArr, hzArr, haArr = {}, {}, {}
 		for k = 1, thCount do
@@ -873,23 +1429,24 @@ local function pickBestEscapeDirRollout(me, threatSnakes, threatHeads)
 		end
 
 		local prevT = 0
-		for stepIdx = 1, 5 do
+		for stepIdx = 1, 6 do
 			local t = ROLLOUT_T[stepIdx]
 			local dtS = t - prevT
 			prevT = t
 
-			-- Advance our head along curved turn toward ray
+			local prevX, prevZ = sx, sz
 			local diff = wrapAngle(targetAng - ca)
 			ca = ca + math.clamp(diff, -myTurnRate * dtS, myTurnRate * dtS)
 			sx = sx + math.cos(ca) * simSpeed * dtS
 			sz = sz + math.sin(ca) * simSpeed * dtS
 
-			if isPointBlocked(w, sx, sz, myHalf + 2.5) then
+			-- Check both midpoint AND endpoint so high-speed 1T+ snakes cannot tunnel through internal obstacle blocks!
+			local midX, midZ = (prevX + sx) * 0.5, (prevZ + sz) * 0.5
+			if isPointBlocked(w, midX, midZ, myHalf + 2.5) or isPointBlocked(w, sx, sz, myHalf + 2.5) then
 				hitWall = true
 				break
 			end
 
-			-- Advance each active threat head curving toward our projected position
 			for k = 1, thCount do
 				local ah = activeHeads[k]
 				local tSpd = ah.spd
@@ -907,7 +1464,7 @@ local function pickBestEscapeDirRollout(me, threatSnakes, threatHeads)
 				if gh < minHeadGap then
 					minHeadGap = gh
 				end
-				if stepIdx == 5 then
+				if stepIdx == 6 then
 					if gh < endPrimaryGap then
 						endPrimaryGap = gh
 					end
@@ -923,7 +1480,6 @@ local function pickBestEscapeDirRollout(me, threatSnakes, threatHeads)
 				end
 			end
 
-			-- Check close threat body segments (per-step minimum)
 			for bIdx = 1, #closeBodies do
 				local b = closeBodies[bIdx]
 				local gb = math.sqrt((sx - b.x) ^ 2 + (sz - b.z) ^ 2) - (myHalf + b.half)
@@ -937,45 +1493,42 @@ local function pickBestEscapeDirRollout(me, threatSnakes, threatHeads)
 			local minGap = math.min(minHeadGap, minBodyGap)
 			local ringDot = rx * ringUX + rz * ringUZ
 
-			-- Emergency fallback tier (always maximizes physical survival clearance if pinched)
-			local fbScore = minGap * 180 + math.min(endPrimaryGap, 160) * 25 + ringDot * 220
+			local fbScore = minGap * 180 + math.min(endPrimaryGap, 180) * 25 + ringDot * 220
 			if fbScore > fbBestScore then
 				fbBestScore = fbScore
 				fbBestDir = ray
 			end
 
-			-- Collision-free strategic tier (NO blanket awayDot penalty -> allows true flank cutbacks out of corners!)
-			if minGap >= 20 then
+			if minGap >= safeGapGate then
 				local dwx = math.max(0, arena.hx - math.abs(sx - arena.cx))
 				local dwz = math.max(0, arena.hz - math.abs(sz - arena.cz))
 				local endMinWall = math.min(dwx, dwz)
 				local fwdWall = wallClearanceLong(w, sx, sz, math.cos(ca), math.sin(ca), myHalf, 240)
+				-- Also check flanking clearance (+/- 45 deg) at rollout endpoint to avoid getting pinned against internal blocks!
+				local flWall = wallClearanceLong(w, sx, sz, math.cos(ca + 0.78), math.sin(ca + 0.78), myHalf, 120)
+				local frWall = wallClearanceLong(w, sx, sz, math.cos(ca - 0.78), math.sin(ca - 0.78), myHalf, 120)
 
 				local score = 0
-				-- 1. Arena-Ring Orbital alignment (curves around open middle instead of herding into corners)
 				if antiCornerRing then
 					score = score + ringDot * 2250
 				end
 
-				-- 2. Wall, corner-room & forward runway depth at rollout endpoint
-				if endMinWall < 145 then
-					score = score - (145 - endMinWall) * 48
+				if endMinWall < 150 then
+					score = score - (150 - endMinWall) * 48
 				end
-				if fwdWall < 115 then
-					score = score - (115 - fwdWall) * 42
+				if fwdWall < 120 then
+					score = score - (120 - fwdWall) * 45
 				end
 				score = score + math.min(dwx, 230) * 5.5 + math.min(dwz, 230) * 5.5
+				score = score + (flWall + frWall) * 3.5
 
-				-- 3. Healthy gap at endpoint & across rollout
-				score = score + math.min(endPrimaryGap, 180) * 24
-				score = score + math.min(minGap, 70) * 18
+				score = score + math.min(endPrimaryGap, 190) * 24
+				score = score + math.min(minGap, 75) * 18
 
-				-- 4. Giant overshoot bonus (rewards breaking giant's heading line so its wide turn radius misses us)
 				if endAlignCount > 0 then
 					score = score + (endAlignSum / endAlignCount) * 680
 				end
 
-				-- 5. Smooth escape commitment (prevents left/right chatter)
 				if lastFleeDir then
 					score = score + (rx * lastFleeDir.X + rz * lastFleeDir.Z) * 185
 				elseif currentHeading then
@@ -1002,8 +1555,8 @@ local function pickBestSafeDir(me, preferredDir, threatSnakes, threatHeads)
 	local w = genv.MERGE_WORLD
 	local mp = me.Position
 	local mpX, mpZ = mp.X, mp.Z
-	local myHalf = me.Size.X * 0.5 + 1.5
-	local lookDist = 56
+	local myHalf = me.Size.X * 0.5 + 1.8
+	local lookDist = math.max(58, mySpeed * 0.55)
 
 	local bestDir = preferredDir or currentHeading or RAYS_24[1]
 	local bestScore = -1e18
@@ -1021,7 +1574,7 @@ local function pickBestSafeDir(me, preferredDir, threatSnakes, threatHeads)
 		local openSpace = (clearD + leftClear * 0.5 + rightClear * 0.5) * 0.5
 
 		local score = 0
-		if clearD < 16 then
+		if clearD < 18 then
 			score = score - 9000 + clearD * 100
 		elseif clearD < lookDist then
 			score = score - (lookDist - clearD) * 32
@@ -1031,13 +1584,13 @@ local function pickBestSafeDir(me, preferredDir, threatSnakes, threatHeads)
 		score = score + openSpace * 1.5
 
 		local speedEst = math.max(mySpeed, 65)
-		local d1 = math.min(clearD, speedEst * 0.25, 20)
-		local d2 = math.min(clearD, speedEst * 0.60, 42)
+		local d1 = math.min(clearD, speedEst * 0.25, 24)
+		local d2 = math.min(clearD, speedEst * 0.60, 48)
 		local s1x, s1z = mpX + ray.X * d1, mpZ + ray.Z * d1
 		local s2x, s2z = mpX + ray.X * d2, mpZ + ray.Z * d2
 
 		for _, th in ipairs(threatHeads) do
-			if th.gap < fleeRadius + 130 then
+			if th.gap < fleeRadius + 150 then
 				local h1x, h1z = th.x + th.vx * 0.25, th.z + th.vz * 0.25
 				local h2x, h2z = th.x + th.vx * 0.60, th.z + th.vz * 0.60
 				local gNow = math.sqrt((s1x - th.x) ^ 2 + (s1z - th.z) ^ 2) - (myHalf + th.half)
@@ -1046,14 +1599,14 @@ local function pickBestSafeDir(me, preferredDir, threatSnakes, threatHeads)
 				local minHeadGap = math.min(gNow, gT1, gT2)
 
 				score = score + math.min(minHeadGap, 160) * 7
-				if minHeadGap < fleeRadius + 20 then
-					score = score - (fleeRadius + 20 - minHeadGap) * 16
+				if minHeadGap < fleeRadius + 25 then
+					score = score - (fleeRadius + 25 - minHeadGap) * 16
 				end
 			end
 		end
 
 		for _, sn in ipairs(threatSnakes) do
-			if sn.minGap < fleeRadius + 80 and #sn.bodySegs > 0 then
+			if sn.minGap < fleeRadius + 90 and #sn.bodySegs > 0 then
 				local minBodyGap = 1e9
 				for _, b in ipairs(sn.bodySegs) do
 					local g1 = math.sqrt((s1x - b.x) ^ 2 + (s1z - b.z) ^ 2) - (myHalf + b.half)
@@ -1063,8 +1616,8 @@ local function pickBestSafeDir(me, preferredDir, threatSnakes, threatHeads)
 						minBodyGap = g
 					end
 				end
-				if minBodyGap < 46 then
-					score = score - (46 - minBodyGap) * 48
+				if minBodyGap < 48 then
+					score = score - (48 - minBodyGap) * 48
 				end
 			end
 		end
@@ -1103,15 +1656,15 @@ local function pointInThreatZone(x, z, myHalf, extraMargin, threatSnakes, threat
 		if th.spd > 20 then
 			local endX, endZ = th.x + th.vx * 1.4, th.z + th.vz * 1.4
 			local coneD, coneT = pointToSegDistXZ(th.x, th.z, endX, endZ, x, z)
-			if coneT > 0.02 and coneD < (myHalf + th.half + 50 + extraMargin * 0.4) then
+			if coneT > 0.02 and coneD < (myHalf + th.half + 52 + extraMargin * 0.4) then
 				return true
 			end
 		end
 	end
 	for _, sn in ipairs(threatSnakes) do
-		if sn.minGap < fleeRadius + 160 then
+		if sn.minGap < fleeRadius + 175 then
 			for _, b in ipairs(sn.bodySegs) do
-				local bm = 40 + myHalf + b.half + extraMargin * 0.3
+				local bm = 42 + myHalf + b.half + extraMargin * 0.3
 				local bdx, bdz = x - b.x, z - b.z
 				if (bdx * bdx + bdz * bdz) < (bm * bm) then
 					return true
@@ -1122,7 +1675,6 @@ local function pointInThreatZone(x, z, myHalf, extraMargin, threatSnakes, threat
 	return false
 end
 
--- Reject targets that pull us deeper into a wall/corner while a bigger threat is lurking within 280 studs!
 local function isTargetCornerTrap(x, z, arena, threatHeads)
 	if not avoidCornerTraps or not arena or #threatHeads == 0 then
 		return false
@@ -1131,17 +1683,15 @@ local function isTargetCornerTrap(x, z, arena, threatHeads)
 	local dwz = math.max(0, arena.hz - math.abs(z - arena.cz))
 	local targetMinWall = math.min(dwx, dwz)
 	local targetCornerRoom = dwx + dwz
-	-- Only consider outer edge / corner targets (< 115 studs from wall OR cornerRoom < 260)
-	if targetMinWall >= 115 and targetCornerRoom >= 260 then
+	if targetMinWall >= 120 and targetCornerRoom >= 270 then
 		return false
 	end
 	local targetDistCenter = math.sqrt((x - arena.cx) ^ 2 + (z - arena.cz) ^ 2)
 	for _, th in ipairs(threatHeads) do
-		if th.gap < 280 then
+		if th.gap < 300 then
 			local thDistCenter = math.sqrt((th.x - arena.cx) ^ 2 + (th.z - arena.cz) ^ 2)
 			local distThToTarget = math.sqrt((x - th.x) ^ 2 + (z - th.z) ^ 2)
-			-- Threat is within 240 studs of that corner target and closer to the arena center than the target -> TRAP!
-			if distThToTarget < 240 and thDistCenter < targetDistCenter + 25 then
+			if distThToTarget < 250 and thDistCenter < targetDistCenter + 25 then
 				return true
 			end
 		end
@@ -1151,8 +1701,8 @@ end
 
 local function segmentBlockedByThreat(mpX, mpZ, tx, tz, myHalf, threatSnakes, threatHeads)
 	for _, th in ipairs(threatHeads) do
-		if th.gap < fleeRadius + 180 then
-			local margin = 46 + myHalf + th.half
+		if th.gap < fleeRadius + 200 then
+			local margin = 48 + myHalf + th.half
 			local d1, t1 = pointToSegDistXZ(mpX, mpZ, tx, tz, th.x, th.z)
 			if t1 > 0.03 and d1 < margin then
 				return true
@@ -1164,16 +1714,16 @@ local function segmentBlockedByThreat(mpX, mpZ, tx, tz, myHalf, threatSnakes, th
 			if th.spd > 20 then
 				local mx, mz = th.x + th.vx * 0.9, th.z + th.vz * 0.9
 				local d3, t3 = pointToSegDistXZ(mpX, mpZ, tx, tz, mx, mz)
-				if t3 > 0.03 and d3 < margin + 12 then
+				if t3 > 0.03 and d3 < margin + 14 then
 					return true
 				end
 			end
 		end
 	end
 	for _, sn in ipairs(threatSnakes) do
-		if sn.minGap < fleeRadius + 130 then
+		if sn.minGap < fleeRadius + 140 then
 			for _, b in ipairs(sn.bodySegs) do
-				local margin = 32 + myHalf + b.half
+				local margin = 34 + myHalf + b.half
 				local db, tb = pointToSegDistXZ(mpX, mpZ, tx, tz, b.x, b.z)
 				if tb > 0.03 and db < margin then
 					return true
@@ -1184,7 +1734,6 @@ local function segmentBlockedByThreat(mpX, mpZ, tx, tz, myHalf, threatSnakes, th
 	return false
 end
 
--- Close-range direct ram (zero overshoot!) + mid-range wall-safe lead intercept
 local function computeInterceptXZ(w, mpX, mpZ, myHalf, sx, sz, vx, vz, dist)
 	if dist <= 28 then
 		return sx, sz
@@ -1208,9 +1757,10 @@ end
 -- =========================================================
 -- FAST-GROWTH TARGETER (Corner-Safe + Anti-Hopping + Loot Vacuum)
 -- =========================================================
-local function scanTargets(me, radius, safe, threatSnakes, threatHeads, preySnakes)
+local function scanTargets(me, radius, safe, threatSnakes, threatHeads, preySnakes, arena)
 	local v = view()
 	if not v then
+		currentTargetKind = "none"
 		return nil, nil, false, false, "Target: no view"
 	end
 
@@ -1219,11 +1769,11 @@ local function scanTargets(me, radius, safe, threatSnakes, threatHeads, preySnak
 	local mp = me.Position
 	local mpX, mpZ, mpY = mp.X, mp.Z, mp.Y
 	local mySize = me.Size.X
-	local myHalf = mySize * 0.5 + 1.2
+	local myHalf = mySize * 0.5 + 1.4
 	local myExact = readExactCubeValue(me, true)
 	local maxEdibleCubeSize = mySize * 1.001
-	local snakeSearchRadius = math.min(math.max(radius, 340), 420)
-	local arena = (safe and #threatHeads > 0) and getArenaGeometry(w, mpX, mpZ, myHalf) or nil
+	local snakeSearchRadius = math.min(math.max(radius, 340), 440)
+	arena = arena or ((safe and #threatHeads > 0) and getArenaGeometry(w, mpX, mpZ, myHalf, me) or nil)
 
 	local cands = {}
 	local exactCount = 0
@@ -1244,7 +1794,7 @@ local function scanTargets(me, radius, safe, threatSnakes, threatHeads, preySnak
 				end
 
 				local cp = c.Position
-				if cp.Y > -500 and cp.Y <= mpY + 16 and c.Size.X <= maxEdibleCubeSize then
+				if cp.Y > -500 and cp.Y <= mpY + 18 and c.Size.X <= maxEdibleCubeSize then
 					local dx, dz = cp.X - mpX, cp.Z - mpZ
 					local d = math.sqrt(dx * dx + dz * dz)
 					if d < searchRad then
@@ -1446,9 +1996,11 @@ local function scanTargets(me, radius, safe, threatSnakes, threatHeads, preySnak
 	if #cands == 0 then
 		currentTarget = nil
 		currentTargetIsSnake = false
+		currentTargetKind = "none"
 		return nil, nil, false, false, "Target: cruising open"
 	end
 
+	lastExactRatio = exactCount / math.max(1, #cands)
 	local useExact = exactCount >= math.max(1, math.floor(#cands * 0.40))
 	local alpha = 0.65 + sizePriority * 0.08
 	local beta = 2.00 + sizePriority * 0.45
@@ -1593,12 +2145,14 @@ local function scanTargets(me, radius, safe, threatSnakes, threatHeads, preySnak
 	if not bestItem then
 		currentTarget = nil
 		currentTargetIsSnake = false
+		currentTargetKind = "none"
 		return nil, nil, false, false, ("Cruising open (skipped %d wall/threat)"):format(wallSkipped)
 	end
 
 	local isSnake = bestItem.kind ~= "cube"
 	currentTarget = bestItem.part
 	currentTargetIsSnake = isSnake
+	currentTargetKind = bestItem.kind
 
 	local targetIsBig = isSnake or ((bestItem.weight >= maxWeight * 0.28) and (bestItem.sz >= mySize * 0.55))
 	local valLabel = (useExact and bestItem.exact) and formatShort(bestItem.exact) or ("sz " .. ("%.1f"):format(bestItem.sz))
@@ -1619,7 +2173,7 @@ local function scanTargets(me, radius, safe, threatSnakes, threatHeads, preySnak
 end
 
 local targetCache = { t = 0 }
-local function cachedTargetScan(me, radius, safe, threatSnakes, threatHeads, preySnakes)
+local function cachedTargetScan(me, radius, safe, threatSnakes, threatHeads, preySnakes, arena)
 	local now = os.clock()
 	local ttl = currentTargetIsSnake and 0.05 or 0.09
 	if
@@ -1629,7 +2183,7 @@ local function cachedTargetScan(me, radius, safe, threatSnakes, threatHeads, pre
 		or (targetCache.part and (not targetCache.part.Parent or (unreachableTargets[targetCache.part] and now < unreachableTargets[targetCache.part])))
 		or now - targetCache.t > ttl
 	then
-		local part, aimPos, big, isSnake, lbl = scanTargets(me, radius, safe, threatSnakes, threatHeads, preySnakes)
+		local part, aimPos, big, isSnake, lbl = scanTargets(me, radius, safe, threatSnakes, threatHeads, preySnakes, arena)
 		targetCache = {
 			t = now,
 			me = me,
@@ -1672,6 +2226,9 @@ local function updateCircleAndTargetWatchdog(me, target, isSnake, threatSnakes, 
 				currentTargetIsSnake = false
 				lockPart = nil
 				targetCache.t = 0
+				if activeRound then
+					activeRound.stats.stalledDrops = activeRound.stats.stalledDrops + 1
+				end
 				return true
 			end
 		end
@@ -1703,7 +2260,10 @@ local function updateCircleAndTargetWatchdog(me, target, isSnake, threatSnakes, 
 				lockPart = nil
 				targetCache.t = 0
 				trailBuf = {}
-				local arena = getArenaGeometry(genv.MERGE_WORLD, mp.X, mp.Z, me.Size.X * 0.5 + 1.5)
+				if activeRound then
+					activeRound.stats.antiCircleCount = activeRound.stats.antiCircleCount + 1
+				end
+				local arena = getArenaGeometry(genv.MERGE_WORLD, mp.X, mp.Z, me.Size.X * 0.5 + 1.8, me)
 				local openPref = arena.openMag > 1 and Vector3.new(arena.openUX, 0, arena.openUZ) or nil
 				antiCircleDir = pickBestSafeDir(me, openPref, threatSnakes, threatHeads)
 				antiCircleUntil = now + 0.9
@@ -1717,7 +2277,7 @@ end
 
 local Window = SN:CreateWindow({
 	Title = "Merge.io",
-	Subtitle = "Custom Build v8.0",
+	Subtitle = "Custom Build v" .. CONFIG.SCRIPT_VERSION,
 	Theme = Blue,
 	Size = UDim2.fromOffset(500, 490),
 })
@@ -1740,6 +2300,7 @@ end
 
 local steerLock = false
 local boostHeldBySteer = false
+local pendingSave = false
 
 local function setBoostState(want)
 	if want ~= boostHeldBySteer then
@@ -1757,6 +2318,13 @@ local function stepSteer()
 			steerLock = false
 			Ctl.force(nil)
 		end
+		if autoLogRounds and activeRound and not pendingSave then
+			pendingSave = true
+			task.spawn(function()
+				pcall(finalizeAndSaveRound, "killed", false)
+				pendingSave = false
+			end)
+		end
 		prevHeadPos = nil
 		lockPart = nil
 		trailBuf = {}
@@ -1766,9 +2334,27 @@ local function stepSteer()
 		return
 	end
 
+	-- Detect brand new round or respawn into a new Snake model
+	if autoLogRounds then
+		if not activeRound then
+			beginNewRound(me)
+		elseif activeRound.snakeModel ~= me.Parent then
+			local prevRound = activeRound
+			activeRound = nil
+			beginNewRound(me)
+			task.spawn(function()
+				local savedCur = activeRound
+				activeRound = prevRound
+				pcall(finalizeAndSaveRound, "respawned", true)
+				activeRound = savedCur
+			end)
+		end
+	end
+
 	local now = os.clock()
 	local mp = me.Position
 	local mySize = me.Size.X
+	local myHalf = mySize * 0.5 + 1.8
 
 	if prevHeadPos then
 		local dt = now - prevHeadT
@@ -1778,31 +2364,35 @@ local function stepSteer()
 			currentHeading = delta.Unit
 		end
 		if dt > 0.015 and dt < 0.5 and mag > 0.05 then
-			local spd = math.clamp(mag / dt, 25, 180)
+			local spd = math.clamp(mag / dt, 25, 260)
 			mySpeed = mySpeed * 0.7 + spd * 0.3
 		end
 	end
 	prevHeadPos = mp
 	prevHeadT = now
 
-	-- 1. REAL-TIME snake analysis EVERY Heartbeat
+	-- 1. REAL-TIME snake & true arena geometry analysis EVERY Heartbeat
 	local threatSnakes, threatHeads, preySnakes, inDanger, closestGap, threatCount = analyzeSnakes(me)
+	local arena = getArenaGeometry(genv.MERGE_WORLD, mp.X, mp.Z, myHalf, me)
 
 	local dir = nil
 	local wantBoost = autoBoostOn or speedOn
 	local brakingForTurn = false
+	local activeMode = "CRUISE"
+	local activeTarget = nil
+	local activeTargetDist = nil
 
 	if (godOn or godFarm) and inDanger then
 		antiCircleUntil = 0
 		local isEmergency
-		dir, isEmergency = pickBestEscapeDirRollout(me, threatSnakes, threatHeads)
+		dir, isEmergency = pickBestEscapeDirRollout(me, threatSnakes, threatHeads, arena)
 		if godFarm then
 			genv.MERGE_INF = true
 			wantBoost = true
 		end
-		local modeTag = isEmergency and "EMERGENCY" or (antiCornerRing and "RING-EVADE" or "JUKING")
+		activeMode = isEmergency and "EMERGENCY" or (antiCornerRing and "RING-EVADE" or "JUKING")
 		targetDebugText = ("%s (%d threat%s, gap=%d)"):format(
-			modeTag,
+			activeMode,
 			math.max(1, threatCount),
 			threatCount == 1 and "" or "s",
 			math.floor(closestGap)
@@ -1812,23 +2402,27 @@ local function stepSteer()
 		if godFarm and alwaysBoostSmart then
 			wantBoost = true
 		end
+		activeMode = "ANTI-CIRCLE"
 		targetDebugText = "Breaking circle (open area)"
 	else
 		if playOn or godFarm then
 			local target, aimPos, targetIsBig, isSnake, lbl =
-				cachedTargetScan(me, scanRadius, godFarm, threatSnakes, threatHeads, preySnakes)
+				cachedTargetScan(me, scanRadius, godFarm, threatSnakes, threatHeads, preySnakes, arena)
+			activeTarget = target
 			if updateCircleAndTargetWatchdog(me, target, isSnake, threatSnakes, threatHeads) then
 				dir = antiCircleDir or pickBestSafeDir(me, nil, threatSnakes, threatHeads)
 				lbl = "Switching target"
+				activeMode = "ANTI-CIRCLE"
 			elseif target and target.Parent then
 				local tp = target.Position
 				local liveDist = flat(tp - mp).Magnitude
+				activeTargetDist = liveDist
 				local steerPoint = aimPos or tp
 
 				if isSnake then
 					local vel = segVelCache[target]
 					if vel and (vel.samples or 0) >= 2 then
-						local ix, iz = computeInterceptXZ(genv.MERGE_WORLD, mp.X, mp.Z, mySize * 0.5 + 1.2, tp.X, tp.Z, vel.vx, vel.vz, liveDist)
+						local ix, iz = computeInterceptXZ(genv.MERGE_WORLD, mp.X, mp.Z, mySize * 0.5 + 1.4, tp.X, tp.Z, vel.vx, vel.vz, liveDist)
 						steerPoint = Vector3.new(ix, mp.Y, iz)
 					else
 						steerPoint = tp
@@ -1838,15 +2432,16 @@ local function stepSteer()
 				local rawDir = dirTo(mp, steerPoint)
 				if rawDir then
 					local w = genv.MERGE_WORLD
-					local myHalf = mySize * 0.5 + 1.5
-					if isPointBlocked(w, mp.X + rawDir.X * 14, mp.Z + rawDir.Z * 14, myHalf)
-						or isPointBlocked(w, mp.X + rawDir.X * 28, mp.Z + rawDir.Z * 28, myHalf)
+					if isPointBlocked(w, mp.X + rawDir.X * 16, mp.Z + rawDir.Z * 16, myHalf)
+						or isPointBlocked(w, mp.X + rawDir.X * 32, mp.Z + rawDir.Z * 32, myHalf)
 					then
 						dir = pickBestSafeDir(me, rawDir, threatSnakes, threatHeads)
 					else
 						dir = rawDir
 					end
 				end
+
+				activeMode = isSnake and "HUNT" or "CUBE"
 
 				if godFarm then
 					local baseBoost = wantBoost or alwaysBoostSmart or targetIsBig or isSnake
@@ -1857,13 +2452,12 @@ local function stepSteer()
 						if (liveDist < brakeRange and alignDot < 0.84) or (liveDist < closeRange and alignDot < 0.90) then
 							baseBoost = false
 							brakingForTurn = true
+							activeMode = "TURN"
 						end
 					end
 					wantBoost = baseBoost
 				end
 			else
-				-- No safe target right now -> cruise smoothly back toward the open arena center
-				local arena = getArenaGeometry(genv.MERGE_WORLD, mp.X, mp.Z, mySize * 0.5 + 1.5)
 				local openPref = (arena.wallPressure > 0.25 and arena.openMag > 1)
 					and Vector3.new(arena.openUX, 0, arena.openUZ)
 					or currentHeading
@@ -1871,27 +2465,42 @@ local function stepSteer()
 				if godFarm and alwaysBoostSmart then
 					wantBoost = true
 				end
+				activeMode = "CRUISE"
 			end
 			targetDebugText = brakingForTurn and (lbl .. " [TURN]") or lbl
 		elseif auraOn then
-			local t2, aim2, _, _, lbl2 = cachedTargetScan(me, auraR, false, threatSnakes, threatHeads, preySnakes)
+			local t2, aim2, _, _, lbl2 = cachedTargetScan(me, auraR, false, threatSnakes, threatHeads, preySnakes, arena)
+			activeTarget = t2
 			if t2 and t2.Parent then
+				activeTargetDist = flat(t2.Position - mp).Magnitude
 				dir = pickBestSafeDir(me, dirTo(mp, aim2 or t2.Position), threatSnakes, threatHeads)
+				activeMode = "CUBE"
 			end
 			targetDebugText = lbl2
 		end
 	end
 
-	if dir then
-		steerLock = true
-		Ctl.force(dir)
+	-- Apply steering only if any play/evade mode is active
+	if playOn or godOn or auraOn or godFarm then
+		if dir then
+			steerLock = true
+			Ctl.force(dir)
+		elseif steerLock then
+			steerLock = false
+			Ctl.force(nil)
+		end
+
+		if godFarm or autoBoostOn or speedOn then
+			setBoostState(wantBoost)
+		end
 	elseif steerLock then
 		steerLock = false
 		Ctl.force(nil)
 	end
 
-	if godFarm or autoBoostOn or speedOn then
-		setBoostState(wantBoost)
+	-- Record flight telemetry (even if playing manually with Auto-log enabled!)
+	if autoLogRounds and activeRound then
+		recordRoundTick(me, activeMode, wantBoost, dir, activeTarget, activeTargetDist, arena, threatHeads, threatSnakes)
 	end
 end
 
@@ -1904,7 +2513,7 @@ local function ensureSteer()
 		if not alive then
 			return
 		end
-		if playOn or godOn or auraOn or godFarm then
+		if playOn or godOn or auraOn or godFarm or autoLogRounds then
 			pcall(stepSteer)
 		elseif steerLock then
 			steerLock = false
@@ -2246,6 +2855,99 @@ v1:CreateToggle({
 v1:CreateSlider({ Name = "FOV", Min = 30, Max = 120, Default = 70, Step = 1, Callback = function(n) fovVal = n end })
 
 local Set = Window:CreateTab({ Name = "Settings", Icon = "settings" })
+
+local logSec = Set:CreateSection("Round Telemetry (JSON)")
+local lblLog = logSec:CreateLabel(logStatusText)
+task.spawn(function()
+	while alive and task.wait(0.75) do
+		pcall(function()
+			lblLog:SetText(logStatusText)
+		end)
+	end
+end)
+
+logSec:CreateToggle({
+	Name = "Auto-log every round to JSON (" .. CONFIG.LOG_FILE .. ")",
+	Default = true,
+	Callback = function(on)
+		autoLogRounds = on
+	end,
+})
+
+logSec:CreateButton({
+	Name = "Save live round snapshot now",
+	Callback = function()
+		if not activeRound then
+			N("Telemetry", "No active round running")
+			return
+		end
+		local saved = finalizeAndSaveRound("manual_snapshot", true)
+		local me = myCube()
+		if me then
+			beginNewRound(me)
+		end
+		if saved then
+			N("Telemetry", "Saved snapshot #" .. saved.roundId)
+		end
+	end,
+})
+
+logSec:CreateButton({
+	Name = "Copy latest round JSON",
+	Callback = function()
+		local store = loadStoredLogStore()
+		if #store.rounds == 0 then
+			N("Telemetry", "No rounds logged yet")
+			return
+		end
+		local latest = store.rounds[#store.rounds]
+		local okEnc, jsonStr = pcall(function()
+			return HttpService:JSONEncode(latest)
+		end)
+		local copyFn = setclipboard or toclipboard
+		if okEnc and copyFn then
+			pcall(copyFn, jsonStr)
+			N("Telemetry", ("Copied round #%d (%d chars)"):format(latest.roundId or #store.rounds, #jsonStr))
+		else
+			N("Telemetry", "Clipboard unavailable — grab " .. CONFIG.LOG_FILE)
+		end
+	end,
+})
+
+logSec:CreateButton({
+	Name = "Copy ALL rounds JSON",
+	Callback = function()
+		local store = loadStoredLogStore()
+		if #store.rounds == 0 then
+			N("Telemetry", "No rounds logged yet")
+			return
+		end
+		local okEnc, jsonStr = pcall(function()
+			return HttpService:JSONEncode(store)
+		end)
+		local copyFn = setclipboard or toclipboard
+		if okEnc and copyFn then
+			pcall(copyFn, jsonStr)
+			N("Telemetry", ("Copied %d rounds (%d chars)"):format(#store.rounds, #jsonStr))
+		else
+			N("Telemetry", "Clipboard unavailable — grab " .. CONFIG.LOG_FILE)
+		end
+	end,
+})
+
+logSec:CreateButton({
+	Name = "Clear rounds.json log",
+	Callback = function()
+		local emptyStore = {
+			schemaVersion = "1.0",
+			scriptVersion = CONFIG.SCRIPT_VERSION,
+			rounds = {},
+		}
+		persistLogStore(emptyStore)
+		N("Telemetry", "Cleared " .. CONFIG.LOG_FILE)
+	end,
+})
+
 local s = Set:CreateSection("Misc")
 local idle
 
@@ -2327,8 +3029,11 @@ s:CreateButton({
 	end,
 })
 
--- Cleanly tear down connections & visuals when you reload a newer version from GitHub
+-- Cleanly tear down connections & flush any active round when reloading from GitHub
 genv.MERGE_CLEANUP = function()
+	if autoLogRounds and activeRound then
+		pcall(finalizeAndSaveRound, "script_reloaded", true)
+	end
 	alive = false
 	playOn, godOn, auraOn, godFarm = false, false, false, false
 	autoBoostOn, speedOn = false, false
@@ -2366,4 +3071,4 @@ genv.MERGE_CLEANUP = function()
 	end
 end
 
-SN:Notify({ Title = "Merge.io", Content = "Custom build v8.0 loaded", Duration = 3 })
+SN:Notify({ Title = "Merge.io", Content = "Custom build v" .. CONFIG.SCRIPT_VERSION .. " loaded", Duration = 3 })
