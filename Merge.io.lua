@@ -1,9 +1,9 @@
--- Merge.io — Standalone Merged Script (Ready for GitHub)
+-- Merge.io — Standalone Merged Script (v2.0 — Value-Optimized Pathfinder)
 -- Replaces Skyline Network Loader + Loader Core + Merge.io.lua
--- Load via: loadstring(game:HttpGet("https://raw.githubusercontent.com/<USER>/<REPO>/main/Merge.io.lua"))()
+-- Load via: loadstring(game:HttpGet("https://raw.githubusercontent.com/AdaptCharm/lua/main/Merge.io.lua?t=" .. os.time()))()
 
 local CONFIG = {
-	GAME_ID = 10780713236, -- Merge.io Universe/GameId from Loader Core
+	GAME_ID = 10780713236, -- Merge.io Universe/GameId
 	ENFORCE_GAME_ID = true,
 	UI_LIB_URL = "https://gitlab.com/skyline-network-team/skyline-network/-/raw/main/Skyline%20Network/Skyline%20Network%20UI.luau?ref_type=heads",
 }
@@ -105,48 +105,163 @@ local function dirTo(from, to)
 	return d.Unit
 end
 
-local function scan(me, radius, safe)
-	local v = view()
-	if not v then
-		return nil, nil, 0
+-- =========================================================
+-- CUBE VALUE EXTRACTION (exact label/attribute + Size.X fallback)
+-- =========================================================
+local SUFFIX = { k = 1e3, m = 1e6, b = 1e9, t = 1e12, q = 1e15 }
+local DIRECT_ATTRS = { "Value", "Number", "Amount", "Score", "Mass", "SizeValue" }
+local TIER_ATTRS = { "Tier", "Level", "Power", "Exponent" }
+local valCache = setmetatable({}, { __mode = "k" })
+
+local function parseValueText(str)
+	if type(str) ~= "string" then
+		return nil
 	end
-	local mp = me.Position
-	local best, bd
-	local danger = Vector3.zero
-	local threats = 0
-	local tl = {}
-	for _, c in ipairs(v:GetChildren()) do
-		if c.Name == "Snake" and c ~= me.Parent then
-			for _, p in ipairs(c:GetChildren()) do
-				if p:IsA("MeshPart") and p.Position.Y > -500 and p.Size.X > me.Size.X * 1.001 then
-					tl[#tl + 1] = p
+	local clean = str:gsub(",", ""):gsub("%s+", ""):lower()
+	local num, suf = clean:match("^([%d%.]+)([kmbtq]?)$")
+	if not num then
+		return nil
+	end
+	local n = tonumber(num)
+	if not n or n <= 0 then
+		return nil
+	end
+	return suf ~= "" and (n * (SUFFIX[suf] or 1)) or n
+end
+
+local function formatShort(n)
+	if not n then
+		return "?"
+	end
+	if n >= 1e9 then
+		return ("%.1fB"):format(n / 1e9)
+	elseif n >= 1e6 then
+		return ("%.1fM"):format(n / 1e6)
+	elseif n >= 1e3 then
+		return ("%.1fK"):format(n / 1e3)
+	end
+	return tostring(math.floor(n + 0.5))
+end
+
+local function readExactCubeValue(part)
+	local sx = part.Size.X
+	local cached = valCache[part]
+	if cached and math.abs(cached.sx - sx) < 0.05 then
+		return cached.val
+	end
+
+	local val = nil
+
+	-- 1. Check displayed text on the cube (SurfaceGui / BillboardGui TextLabel)
+	local lbl = part:FindFirstChildWhichIsA("TextLabel", true)
+	if lbl and lbl.Text and lbl.Text ~= "" then
+		val = parseValueText(lbl.Text)
+	end
+
+	-- 2. Check numeric attributes directly on the cube
+	if not val then
+		for _, attr in ipairs(DIRECT_ATTRS) do
+			local a = part:GetAttribute(attr)
+			if type(a) == "number" and a > 0 then
+				val = a
+				break
+			elseif type(a) == "string" then
+				local p = parseValueText(a)
+				if p then
+					val = p
+					break
 				end
 			end
 		end
 	end
-	for _, c in ipairs(v:GetChildren()) do
-		if c.Name == "Cube" and c:IsA("BasePart") then
-			local d = (flat(c.Position - mp)).Magnitude
-			if c.Position.Y > -500 and d < radius and c.Size.X <= me.Size.X * 1.001 then
-				local ok = true
-				if safe then
-					for _, p in ipairs(tl) do
-						if flat(c.Position - p.Position).Magnitude < 90 + p.Size.X then
-							ok = false
-							break
-						end
-					end
-				end
-				if ok and (not bd or d < bd) then
-					best, bd = c, d
-				end
+
+	-- 3. Check tier/exponent attributes (2^tier)
+	if not val then
+		for _, attr in ipairs(TIER_ATTRS) do
+			local a = part:GetAttribute(attr)
+			if type(a) == "number" and a >= 1 and a <= 60 then
+				val = 2 ^ a
+				break
 			end
-		elseif c.Name == "Snake" and c ~= me.Parent then
+		end
+	end
+
+	valCache[part] = { sx = sx, val = val }
+	return val
+end
+
+-- Distance from point P to segment A->B on the XZ plane
+local function pointToSegDistXZ(ax, az, bx, bz, px, pz)
+	local abx, abz = bx - ax, bz - az
+	local lenSq = abx * abx + abz * abz
+	if lenSq < 1e-4 then
+		local dx, dz = px - ax, pz - az
+		return math.sqrt(dx * dx + dz * dz), 0
+	end
+	local t = ((px - ax) * abx + (pz - az) * abz) / lenSq
+	if t < 0 then
+		t = 0
+	elseif t > 1 then
+		t = 1
+	end
+	local cx, cz = ax + abx * t, az + abz * t
+	local dx, dz = px - cx, pz - cz
+	return math.sqrt(dx * dx + dz * dz), t
+end
+
+-- =========================================================
+-- PATHFINDER SETTINGS & STATE
+-- =========================================================
+local playOn, godOn, auraOn, auraR, godFarm = false, false, false, 60, false
+local autoBoostOn, speedOn = false, false
+local scanRadius = 280
+local sizePriority = 6 -- 1 = favor closest, 10 = aggressively favor largest cubes
+local boostForBig = true
+
+local currentTarget = nil
+local currentHeading = nil
+local prevHeadPos = nil
+local targetDebugText = "Target: idle"
+
+local function segmentBlockedByThreat(mpX, mpZ, tx, tz, threatsList)
+	for _, p in ipairs(threatsList) do
+		local pp = p.Position
+		local dist, t = pointToSegDistXZ(mpX, mpZ, tx, tz, pp.X, pp.Z)
+		if t > 0.05 and dist < 26 + p.Size.X * 1.1 then
+			return true
+		end
+	end
+	return false
+end
+
+-- =========================================================
+-- VALUE-OPTIMIZED 2-HOP + CORRIDOR PATHFINDER
+-- =========================================================
+local function scan(me, radius, safe)
+	local v = view()
+	if not v then
+		targetDebugText = "Target: no view"
+		return nil, nil, 0, false
+	end
+
+	local mp = me.Position
+	local mpX, mpZ = mp.X, mp.Z
+	local mySize = me.Size.X
+	local maxEdibleSize = mySize * 1.001
+
+	local danger = Vector3.zero
+	local threats = 0
+	local tl = {}
+
+	-- Pass 1: Collect bigger enemy snake segments (threats)
+	for _, c in ipairs(v:GetChildren()) do
+		if c.Name == "Snake" and c ~= me.Parent then
 			for _, p in ipairs(c:GetChildren()) do
-				if p:IsA("MeshPart") and p.Position.Y > -500 and p.Size.X > me.Size.X * 1.001 then
+				if p:IsA("MeshPart") and p.Position.Y > -500 and p.Size.X > maxEdibleSize then
+					tl[#tl + 1] = p
 					local off = flat(mp - p.Position)
 					local d = off.Magnitude
-					if d < 45 + p.Size.X and d > 0.01 then
+					if d < 50 + p.Size.X and d > 0.01 then
 						danger = danger + off.Unit * (1 / math.max(d, 1)) * 100
 						threats = threats + 1
 					end
@@ -154,24 +269,195 @@ local function scan(me, radius, safe)
 			end
 		end
 	end
-	return best, danger, threats
+
+	-- Pass 2: Gather edible cubes within scan radius (auto-fallback to whole map if local radius is empty)
+	local function collectCubes(searchRad)
+		local list = {}
+		local exactCount = 0
+		local minSz = 1e9
+		for _, c in ipairs(v:GetChildren()) do
+			if c.Name == "Cube" and c:IsA("BasePart") then
+				local cp = c.Position
+				if cp.Y > -500 and c.Size.X <= maxEdibleSize then
+					local dx, dz = cp.X - mpX, cp.Z - mpZ
+					local d = math.sqrt(dx * dx + dz * dz)
+					if d < searchRad then
+						local ok = true
+						if safe then
+							for _, p in ipairs(tl) do
+								local pp = p.Position
+								local tdx, tdz = cp.X - pp.X, cp.Z - pp.Z
+								local margin = 80 + p.Size.X
+								if (tdx * tdx + tdz * tdz) < (margin * margin) then
+									ok = false
+									break
+								end
+							end
+						end
+						if ok then
+							local ex = readExactCubeValue(c)
+							if ex then
+								exactCount = exactCount + 1
+							end
+							local sz = c.Size.X
+							if sz < minSz then
+								minSz = sz
+							end
+							list[#list + 1] = {
+								part = c,
+								x = cp.X,
+								z = cp.Z,
+								d = d,
+								sz = sz,
+								exact = ex,
+								ux = d > 0.01 and (dx / d) or 0,
+								uz = d > 0.01 and (dz / d) or 0,
+							}
+						end
+					end
+				end
+			end
+		end
+		return list, exactCount, minSz
+	end
+
+	local cands, exactCount, minSz = collectCubes(radius)
+	if #cands == 0 and radius < 1e8 then
+		cands, exactCount, minSz = collectCubes(1e9)
+	end
+
+	if #cands == 0 then
+		currentTarget = nil
+		targetDebugText = "Target: none"
+		return nil, danger, threats, false
+	end
+
+	-- Use exact numeric values if the map exposes them, otherwise consistent exponential Size.X scaling
+	local useExact = exactCount >= math.max(1, math.floor(#cands * 0.5))
+	local alpha = 0.55 + sizePriority * 0.08 -- Exact value exponent (at 6 -> 1.03)
+	local beta = 0.60 + sizePriority * 0.22 -- Size.X fallback exponent (at 6 -> 1.92)
+	local turnCost = 14 + mySize * 1.4
+	local hx = currentHeading and currentHeading.X or 0
+	local hz = currentHeading and currentHeading.Z or 0
+	local hasHeading = currentHeading ~= nil
+
+	local maxWeight = 0
+	for _, item in ipairs(cands) do
+		local rawVal
+		if useExact and item.exact then
+			rawVal = item.exact
+			item.weight = rawVal ^ alpha
+		else
+			-- Exponential scaling on Size.X so each tier strongly beats lower tiers
+			local delta = math.max(0, item.sz - minSz)
+			rawVal = 2 ^ (delta * beta)
+			item.weight = rawVal
+		end
+		item.rawVal = rawVal
+		if item.weight > maxWeight then
+			maxWeight = item.weight
+		end
+
+		local dot = hasHeading and (item.ux * hx + item.uz * hz) or 0.5
+		local turnPen = (1 - dot) * turnCost
+		item.effD = item.d + turnPen + 8
+		item.baseScore = item.weight / item.effD
+	end
+
+	-- Sort descending by single-cube value-per-distance rate
+	table.sort(cands, function(a, b)
+		return a.baseScore > b.baseScore
+	end)
+
+	-- Evaluate top K candidates with corridor sweep + 2-hop cluster lookahead
+	local topK = math.min(#cands, 28)
+	local corridorLimit = math.min(#cands, 90)
+	local sweepWidthBase = mySize * 0.85 + 3.5
+
+	local bestItem = nil
+	local bestScore = -1
+
+	for i = 1, topK do
+		local A = cands[i]
+
+		-- Skip cubes whose direct path slices right across a bigger snake
+		if safe and #tl > 0 and segmentBlockedByThreat(mpX, mpZ, A.x, A.z, tl) then
+			continue
+		end
+
+		-- Corridor bonus: free cubes eaten directly along the line from head -> A
+		local corridorVal = 0
+		for j = 1, corridorLimit do
+			if j ~= i then
+				local B = cands[j]
+				if B.d < A.d then
+					local perp, t = pointToSegDistXZ(mpX, mpZ, A.x, A.z, B.x, B.z)
+					if t > 0.05 and t < 0.95 and perp <= (sweepWidthBase + B.sz * 0.45) then
+						corridorVal = corridorVal + B.weight * 0.85
+					end
+				end
+			end
+		end
+
+		local totalVal1 = A.weight + corridorVal
+		local score = totalVal1 / A.effD
+
+		-- 2-hop lookahead: check if eating A chains immediately into another high-value cube C
+		for j = 1, topK do
+			if j ~= i then
+				local C = cands[j]
+				local dx, dz = C.x - A.x, C.z - A.z
+				local dAC = math.sqrt(dx * dx + dz * dz)
+				if dAC > 0.5 and dAC < 115 then
+					local dot2 = (dx / dAC) * A.ux + (dz / dAC) * A.uz
+					local turn2 = (1 - dot2) * (turnCost * 0.7)
+					local twoHopScore = (totalVal1 + C.weight * 0.85) / (A.effD + dAC + turn2)
+					if twoHopScore > score then
+						score = twoHopScore
+					end
+				end
+			end
+		end
+
+		-- Stickiness hysteresis so the snake finishes eating its locked cube instead of jittering
+		if A.part == currentTarget then
+			score = score * 1.22
+		end
+
+		if score > bestScore then
+			bestScore = score
+			bestItem = A
+		end
+	end
+
+	-- Fallback if every topK candidate had a blocked path
+	if not bestItem then
+		bestItem = cands[1]
+	end
+
+	currentTarget = bestItem.part
+	local targetIsBig = (bestItem.weight >= maxWeight * 0.35) and (bestItem.sz >= mySize * 0.55)
+	local valLabel = useExact and formatShort(bestItem.exact) or ("sz " .. ("%.1f"):format(bestItem.sz))
+	targetDebugText = ("Target: %s (d=%d, %s)"):format(valLabel, math.floor(bestItem.d), useExact and "exact" or "size")
+
+	return bestItem.part, danger, threats, targetIsBig
 end
 
 local cache = { t = 0 }
 local function cachedScan(me, radius, safe)
 	local now = os.clock()
-	if cache.me ~= me or cache.safe ~= safe or cache.radius ~= radius or now - cache.t > 0.12 then
-		local a, b, c = scan(me, radius, safe)
-		cache = { t = now, me = me, safe = safe, radius = radius, a = a, b = b, c = c }
+	if cache.me ~= me or cache.safe ~= safe or cache.radius ~= radius or now - cache.t > 0.10 then
+		local a, b, c, big = scan(me, radius, safe)
+		cache = { t = now, me = me, safe = safe, radius = radius, a = a, b = b, c = c, big = big }
 	end
-	return cache.a, cache.b, cache.c
+	return cache.a, cache.b, cache.c, cache.big
 end
 
 local Window = SN:CreateWindow({
 	Title = "Merge.io",
-	Subtitle = "Custom Build",
+	Subtitle = "Custom Build v2.0",
 	Theme = Blue,
-	Size = UDim2.fromOffset(500, 380),
+	Size = UDim2.fromOffset(500, 420),
 })
 
 local alive = true
@@ -190,7 +476,6 @@ local function loop(sec, name, every, fn)
 	})
 end
 
-local playOn, godOn, auraOn, auraR, godFarm = false, false, false, 60, false
 local steerLock = false
 local lastPos, lastT, escapeUntil, escapeDir = nil, 0, 0, nil
 
@@ -228,11 +513,21 @@ local function stepSteer()
 	local me = myCube()
 	if not me then
 		Ctl.force(nil)
+		prevHeadPos = nil
 		return
 	end
 	local mp = me.Position
-	local radius = 1e9
-	local target, danger, threats = cachedScan(me, radius, godFarm)
+
+	-- Track actual heading vector from head movement for turn-cost calculation
+	if prevHeadPos then
+		local delta = flat(mp - prevHeadPos)
+		if delta.Magnitude > 0.25 then
+			currentHeading = delta.Unit
+		end
+	end
+	prevHeadPos = mp
+
+	local target, danger, threats = cachedScan(me, scanRadius, godFarm)
 	local dir
 	if (godOn or godFarm) and danger and threats > 0 and danger.Magnitude > 0 then
 		dir = danger.Unit
@@ -304,7 +599,9 @@ local function holdBoost(on, active)
 		pcall(Ctl.press, "boost", true)
 		task.wait(0.25)
 	end
-	pcall(Ctl.press, "boost", false)
+	if not autoBoostOn and not speedOn then
+		pcall(Ctl.press, "boost", false)
+	end
 end
 
 m1:CreateToggle({
@@ -313,38 +610,88 @@ m1:CreateToggle({
 		genv.MERGE_INF = on
 	end,
 })
-m1:CreateToggle({ Name = "Auto boost", Callback = holdBoost })
+m1:CreateToggle({
+	Name = "Auto boost",
+	Callback = function(on, active)
+		autoBoostOn = on
+		holdBoost(on, active)
+	end,
+})
 m1:CreateToggle({
 	Name = "Speed (infinite boost + always boosting)",
 	Callback = function(on, active)
-		genv.MERGE_INF = on
+		speedOn = on
+		genv.MERGE_INF = on or godFarm
 		holdBoost(on, active)
-		if not on then
+		if not on and not godFarm then
 			genv.MERGE_INF = false
 		end
 	end,
 })
 
 local m3 = Main:CreateSection("Play")
+local lblTarget = m3:CreateLabel("Target: idle")
+task.spawn(function()
+	while alive and task.wait(0.35) do
+		pcall(function()
+			lblTarget:SetText(targetDebugText)
+		end)
+	end
+end)
+
 m3:CreateToggle({
 	Name = "Smart auto play",
 	Callback = function(on, active)
 		godFarm = on
-		genv.MERGE_INF = on
-		while alive and on and active() do
-			local me = myCube()
-			local flee = false
-			if me then
-				local _, _, th = cachedScan(me, 1e9, godFarm)
-				flee = th and th > 0
-			end
-			pcall(Ctl.press, "boost", flee)
-			task.wait(0.2)
-		end
-		pcall(Ctl.press, "boost", false)
-		if not on then
+		if on then
+			genv.MERGE_INF = true
+		elseif not speedOn then
 			genv.MERGE_INF = false
 		end
+		while alive and on and active() do
+			local me = myCube()
+			local wantBoost = autoBoostOn or speedOn
+			if not wantBoost and me then
+				local _, _, th, targetIsBig = cachedScan(me, scanRadius, godFarm)
+				local flee = th and th > 0
+				wantBoost = flee or (boostForBig and targetIsBig)
+			end
+			pcall(Ctl.press, "boost", wantBoost)
+			task.wait(0.2)
+		end
+		if not autoBoostOn and not speedOn then
+			pcall(Ctl.press, "boost", false)
+		end
+		if not on and not speedOn then
+			genv.MERGE_INF = false
+		end
+	end,
+})
+m3:CreateToggle({
+	Name = "Boost for big cubes (in Smart auto play)",
+	Default = true,
+	Callback = function(on)
+		boostForBig = on
+	end,
+})
+m3:CreateSlider({
+	Name = "Big cube priority (1=nearest, 10=largest)",
+	Min = 1,
+	Max = 10,
+	Default = 6,
+	Step = 1,
+	Callback = function(n)
+		sizePriority = n
+	end,
+})
+m3:CreateSlider({
+	Name = "Scan radius",
+	Min = 80,
+	Max = 600,
+	Default = 280,
+	Step = 20,
+	Callback = function(n)
+		scanRadius = n
 	end,
 })
 m3:CreateToggle({ Name = "Auto play", Callback = function(on) playOn = on end })
@@ -618,6 +965,8 @@ s:CreateButton({
 genv.MERGE_CLEANUP = function()
 	alive = false
 	playOn, godOn, auraOn, godFarm = false, false, false, false
+	autoBoostOn, speedOn = false, false
+	currentTarget, currentHeading, prevHeadPos = nil, nil, nil
 	genv.MERGE_INF = false
 	if steerConn then
 		steerConn:Disconnect()
@@ -647,4 +996,4 @@ genv.MERGE_CLEANUP = function()
 	end
 end
 
-SN:Notify({ Title = "Merge.io", Content = "Custom build loaded", Duration = 3 })
+SN:Notify({ Title = "Merge.io", Content = "Custom build v2.0 loaded", Duration = 3 })
