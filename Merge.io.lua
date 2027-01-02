@@ -1,4 +1,4 @@
--- Merge.io — Standalone Merged Script (v13.0 — Free DiceNormal [P1] + PowerOrbs & Cards [P2] + Collision-Break Rollout)
+-- Merge.io — Standalone Merged Script (v14.0 — Fastest Tangent Path + Zero-Spin Pickups + Dice>RareGifts + Smart #1 King Strategy)
 -- Replaces Skyline Network Loader + Loader Core + Merge.io.lua
 -- Load via: loadstring(game:HttpGet("https://raw.githubusercontent.com/AdaptCharm/lua/main/Merge.io.lua?t=" .. os.time()))()
 
@@ -6,7 +6,7 @@ local CONFIG = {
 	GAME_ID = 10780713236, -- Merge.io Universe/GameId
 	ENFORCE_GAME_ID = true,
 	UI_LIB_URL = "https://gitlab.com/skyline-network-team/skyline-network/-/raw/main/Skyline%20Network/Skyline%20Network%20UI.luau?ref_type=heads",
-	SCRIPT_VERSION = "13.0",
+	SCRIPT_VERSION = "14.0",
 	LOG_FOLDER = "MergeIO_Logs",
 	LOG_FILE = "MergeIO_Logs/rounds.json",
 	MAX_STORED_ROUNDS = 50,
@@ -370,9 +370,11 @@ local playOn, godOn, auraOn, auraR, godFarm = false, false, false, 60, false
 local autoBoostOn, speedOn = false, false
 
 local targetDice = true -- PRIORITY #1: Immediately target free white Dice (DiceNormal) across the entire map
-local targetPowerups = true -- PRIORITY #2: Target PowerOrbs (shield, speed, boost, magnet, etc.)
-local targetCards = true -- PRIORITY #2B: Also collect Cards spawned on the arena (CubeView.Card)
-local powerupRadius = 600 -- Max distance (studs) to detour for non-Dice powerups
+local targetGifts = true -- PRIORITY #2: Target small free gifts sorted rarest -> least rarest (red/epic > blue/rare > common)
+local targetPowerups = true -- PRIORITY #3: Target PowerOrbs (shield, speed, boost, magnet) below Dice & Gifts
+local smartLeaderboardStrategy = true -- Auto-switch: KING #1 (hunt #2/#3/#4 rivals) <-> CLIMBER #2+ (evade + rapid growth)
+local giftRadius = 1600 -- Full-map scan for rare small gifts
+local powerupRadius = 450 -- Detour distance for non-gift PowerOrbs
 local huntSnakes = true -- Hunt & cut edible bots and real players
 local snipeBigTails = true -- Opportunistically bite safe tail segments of larger snakes
 local alwaysBoostSmart = true -- Always boost on straightaways for max growth speed
@@ -411,7 +413,20 @@ local lockStartT = 0
 local lockBestDist = 1e9
 local lockLastProgressT = 0
 local lockIsPickup = false
+local lockIsTopRival = false
+local lockPickupRoot = nil
 local lockTouchStartT = 0
+local pickupTouchedAt = setmetatable({}, { __mode = "k" }) -- [part/root] = firstTouchClock (NEVER resets on overshoot!)
+local currentTargetRoot = nil
+local currentTargetRivalRank = 0
+local bypassSide = 0 -- +1 left, -1 right commitment for shortest-tangent obstacle navigation
+local bypassTargetPart = nil
+
+-- Live Leaderboard Strategy State ("KING" when #1, "CLIMB" when #2+)
+local currentStrategyMode = "CLIMB"
+local currentLeaderboardRank = 0
+local hudLeaderboardCache = { t = 0, myRank = nil, topNames = {} }
+local diceUiCache = { t = 0, active = false }
 local trailBuf = {}
 local lastTrailT = 0
 local antiCircleUntil = 0
@@ -652,14 +667,13 @@ end
 -- =========================================================
 
 -- =========================================================
--- PRIORITY #1 FREE DICE (DiceNormal) & PRIORITY #2 POWERORBS / CARDS SCANNER
--- Directly targets Workspace.GiftDrops.DiceNormal (skips paid DiceGolden / DicePink / GiftEpic)
--- and Workspace.PowerOrbs (+ optional CubeView.Card) with zero false rejections.
+-- PRIORITY #1 FREE WHITE DICE > PRIORITY #2 RAREST-TO-LEAST-RAREST SMALL GIFTS > PRIORITY #3 POWERORBS
+-- Cards are ignored. Paid dice (DiceGolden/DicePink) and paid Robux gifts are skipped.
 -- =========================================================
-local PAID_OR_SKIP_DICE_PATTERNS = {
+local PAID_DICE_PATTERNS = {
 	"gold", "yellow", "pink", "purple", "rainbow", "mythic",
 	"epic", "legend", "vip", "robux", "paid", "premium",
-	"super", "mega", "ultra", "gift", "present", "chest", "crate",
+	"super", "mega", "ultra",
 }
 
 local FREE_DICE_EXACT = {
@@ -673,33 +687,28 @@ local FREE_DICE_EXACT = {
 	dice = true,
 }
 
-local CUBEVIEW_NON_PICKUP = {
-	cube = true,
-	snake = true,
-	flow = true,
-	face = true,
-	aura_atom = true,
-	pointer = true,
-	partyplate = true,
+local PAID_TEXT_KEYWORDS = {
+	"robux", "r$", "buy", "purchase", "shop", "store", "gamepass",
+	"vip", "skins", "leaderboard", "top ", "discord", "group",
+	"code", "coming soon", "fountain", "teleport", "lobby", "invite",
 }
 
-local IGNORED_PROP_KEYWORDS = {
-	"baseplate", "floor", "ground", "wall", "border", "barrier",
-	"obstacle", "pillar", "tree", "fountain", "lobby", "shop", "store",
-	"leaderboard", "spawnlocation", "decor", "terrain", "camera", "sky",
-	"building", "house", "ramp", "bridge", "fence", "sign",
+-- Gift rarity ranking (higher = rarer, strictly prioritized rarest -> least rarest)
+local GIFT_RARITY_RULES = {
+	{ tier = 10, name = "Secret", patterns = { "secret", "divine", "celestial", "cosmic", "godly", "exotic", "omega" } },
+	{ tier = 9, name = "Mythic", patterns = { "mythic", "rainbow", "prismatic", "chroma" } },
+	{ tier = 8, name = "Legendary", patterns = { "legend", "gold", "golden", "orange", "amber" } },
+	{ tier = 7, name = "Epic/Red", patterns = { "epic", "red", "crimson", "ruby", "scarlet", "purple", "violet" } },
+	{ tier = 6, name = "Super/Pink", patterns = { "super", "ultra", "pink", "magenta", "rose" } },
+	{ tier = 5, name = "Rare/Blue", patterns = { "rare", "blue", "cyan", "azure", "sapphire", "aqua" } },
+	{ tier = 4, name = "Uncommon/Green", patterns = { "uncommon", "green", "emerald", "lime" } },
+	{ tier = 3, name = "Common", patterns = { "common", "normal", "basic", "small", "white", "gray", "grey", "yellow" } },
 }
 
-local IGNORED_TEXT_KEYWORDS = {
-	"robux", "r$", "shop", "store", "buy", "skins", "vip", "gamepass",
-	"leaderboard", "top ", "discord", "group", "code", "coming soon",
-	"fountain", "teleport", "lobby", "play", "update", "invite",
-}
-
-local livePickupRegistry = setmetatable({}, { __mode = "k" }) -- [Instance] = true
+local livePickupRegistry = setmetatable({}, { __mode = "k" })
 local discoveredPickupsMap = {}
 local discoveredPickupsList = {}
-local pickupCache = { t = 0, dice = {}, powerups = {} }
+local pickupCache = { t = 0, dice = {}, gifts = {}, powerups = {} }
 local pickupAddedConn = nil
 
 local function strMatchesAny(s, list)
@@ -762,7 +771,19 @@ local function readAttrSummary(inst)
 	return (count > 0 and map or nil), table.concat(hintParts, " ")
 end
 
--- Extract core BasePart, world position, horizontal size, and recursive visibility for any Model or BasePart
+local function hasPaidCostAttr(attrs)
+	if not attrs then
+		return false
+	end
+	for k, v in pairs(attrs) do
+		local lk = tostring(k):lower()
+		if (lk:find("robux") or lk:find("price") or lk:find("cost") or lk:find("productid")) and type(v) == "number" and v > 0 then
+			return true
+		end
+	end
+	return false
+end
+
 local function inspectPickupVisuals(obj)
 	if not obj or not obj.Parent then
 		return nil
@@ -774,6 +795,7 @@ local function inspectPickupVisuals(obj)
 	local vertDim = 0
 	local anySolidVisible = false
 	local hasFx = false
+	local mainColor = nil
 
 	if obj:IsA("BasePart") then
 		corePart = obj
@@ -781,6 +803,7 @@ local function inspectPickupVisuals(obj)
 		horizDim = math.max(obj.Size.X, obj.Size.Z)
 		vertDim = obj.Size.Y
 		anySolidVisible = obj.Transparency < 0.98
+		mainColor = obj.Color
 	elseif obj:IsA("Model") then
 		local bestScore = -1e9
 		for _, d in ipairs(obj:GetDescendants()) do
@@ -790,7 +813,6 @@ local function inspectPickupVisuals(obj)
 				if d.Transparency < 0.98 then
 					anySolidVisible = true
 				end
-				-- Prefer the compact core object near ground over tall vertical sky-beams or wide floor rings
 				local sc = (d.Transparency < 0.98 and 100 or 0)
 					+ (sz.Y <= 25 and 40 or -30)
 					+ (hd <= 24 and 30 or -20)
@@ -808,6 +830,7 @@ local function inspectPickupVisuals(obj)
 			pos = corePart.Position
 			horizDim = math.max(corePart.Size.X, corePart.Size.Z)
 			vertDim = corePart.Size.Y
+			mainColor = corePart.Color
 		else
 			local okPiv, cf = pcall(function()
 				return obj:GetPivot()
@@ -824,7 +847,6 @@ local function inspectPickupVisuals(obj)
 		return nil
 	end
 
-	-- Recursive FX / GUI visibility check (catches ParticleEmitter/BillboardGui inside Attachments!)
 	for _, d in ipairs(obj:GetDescendants()) do
 		if d:IsA("ParticleEmitter") or d:IsA("Beam") or d:IsA("Trail") or d:IsA("PointLight") then
 			if d.Enabled ~= false then
@@ -846,6 +868,7 @@ local function inspectPickupVisuals(obj)
 		pos = pos,
 		horizDim = horizDim,
 		vertDim = vertDim,
+		color = mainColor,
 		visible = anySolidVisible or hasFx or hasGui,
 		anySolidVisible = anySolidVisible,
 		hasFx = hasFx,
@@ -855,7 +878,34 @@ local function inspectPickupVisuals(obj)
 	}
 end
 
-local function recordDiscoveredPickup(kind, obj, labelRaw, pos)
+local function scoreGiftRarity(nameLower, labelLower, attrHint, color)
+	local combined = (nameLower or "") .. " " .. (labelLower or "") .. " " .. (attrHint or "")
+	for _, rule in ipairs(GIFT_RARITY_RULES) do
+		if strMatchesAny(combined, rule.patterns) then
+			return rule.tier, rule.name
+		end
+	end
+	-- Color fallback for small red/blue/purple/gold/green gifts without explicit rarity name
+	if color then
+		local r, g, b = color.R, color.G, color.B
+		if r > 0.72 and g > 0.45 and b < 0.25 then
+			return 8, "Gold"
+		elseif r > 0.62 and g < 0.36 and b < 0.36 then
+			return 7, "Red"
+		elseif r > 0.48 and b > 0.55 and g < 0.38 then
+			return 7, "Purple"
+		elseif r > 0.68 and b > 0.45 and g < 0.52 then
+			return 6, "Pink"
+		elseif b > 0.55 and r < 0.38 then
+			return 5, "Blue"
+		elseif g > 0.55 and r < 0.38 and b < 0.45 then
+			return 4, "Green"
+		end
+	end
+	return 2, "Gift"
+end
+
+local function recordDiscoveredPickup(kind, obj, labelRaw, pos, rarityTier)
 	if #discoveredPickupsList >= 60 then
 		return
 	end
@@ -872,6 +922,7 @@ local function recordDiscoveredPickup(kind, obj, labelRaw, pos)
 		name = obj.Name,
 		class = obj.ClassName,
 		label = labelRaw ~= "" and labelRaw or nil,
+		rarity = rarityTier,
 		path = okFull and fullPath or obj.Name,
 		x = round1(pos.X),
 		z = round1(pos.Z),
@@ -899,20 +950,37 @@ local function isInPlayableArena(pos, mpY)
 	return true, nil
 end
 
--- Classify an item inside Workspace.GiftDrops (ONLY accept free white DiceNormal!)
+-- Detects if the Dice roll/growing popup is currently active on screen (so we NEVER orbit a claimed Dice!)
+local function isDiceRollingUiActive()
+	local now = os.clock()
+	if (now - diceUiCache.t) < 0.20 then
+		return diceUiCache.active
+	end
+	diceUiCache.t = now
+	local active = false
+	pcall(function()
+		for _, desc in ipairs(MS:GetDescendants()) do
+			if desc:IsA("TextLabel") and desc.Visible then
+				local txt = desc.Text
+				if type(txt) == "string" and txt ~= "" then
+					local low = txt:lower()
+					if low:find("dice %- growing") or low:find("rolling%.%.%.") or low == "re-roll" then
+						active = true
+						break
+					end
+				end
+			end
+		end
+	end)
+	diceUiCache.active = active
+	return active
+end
+
+-- Classify an item inside Workspace.GiftDrops:
+--   -> "dice" if FREE white DiceNormal (skips DiceGolden, DicePink, paid dice)
+--   -> "gift" if FREE small gift (GiftEpic, GiftRare, GiftCommon, small red/blue gift, etc.)
 local function classifyGiftDrop(obj, mpY)
 	local nLow = obj.Name:lower()
-	-- Explicitly reject paid dice (DiceGolden, DicePink) and daily/paid gifts (GiftEpic, etc.)
-	if strMatchesAny(nLow, PAID_OR_SKIP_DICE_PATTERNS) then
-		return nil, "paid_or_gift_skipped"
-	end
-
-	local isFreeDiceName = FREE_DICE_EXACT[nLow]
-		or (nLow:find("dice") ~= nil and (nLow:find("normal") ~= nil or nLow:find("white") ~= nil or nLow:find("free") ~= nil or nLow:find("small") ~= nil))
-	if not isFreeDiceName then
-		return nil, "not_free_dice"
-	end
-
 	local vis = inspectPickupVisuals(obj)
 	if not vis or not vis.part then
 		return nil, "no_part"
@@ -924,24 +992,69 @@ local function classifyGiftDrop(obj, mpY)
 	if not vis.visible then
 		return nil, "invisible"
 	end
-	if vis.labelLower ~= "" and strMatchesAny(vis.labelLower, IGNORED_TEXT_KEYWORDS) then
-		return nil, "paid_or_ignored_text"
+	if vis.labelLower ~= "" and strMatchesAny(vis.labelLower, PAID_TEXT_KEYWORDS) then
+		return nil, "paid_text"
+	end
+	local attrs, attrHint = readAttrSummary(obj)
+	if hasPaidCostAttr(attrs) then
+		return nil, "paid_attr"
 	end
 
-	local disp = vis.labelRaw ~= "" and vis.labelRaw or obj.Name
-	return {
-		kind = "dice",
-		root = obj,
-		part = vis.part,
-		label = disp,
-		x = vis.pos.X,
-		z = vis.pos.Z,
-		y = vis.pos.Y,
-		sz = vis.horizDim,
-	}, nil
+	-- 1. Check Dice (ONLY free white DiceNormal; strictly skip DiceGolden / DicePink / paid dice!)
+	if nLow:find("dice") then
+		if strMatchesAny(nLow, PAID_DICE_PATTERNS) then
+			return nil, "paid_dice_skipped"
+		end
+		local isFreeDice = FREE_DICE_EXACT[nLow]
+			or nLow:find("normal") ~= nil
+			or nLow:find("white") ~= nil
+			or nLow:find("free") ~= nil
+			or nLow:find("small") ~= nil
+		if not isFreeDice then
+			return nil, "non_normal_dice"
+		end
+		local disp = vis.labelRaw ~= "" and vis.labelRaw or obj.Name
+		return {
+			kind = "dice",
+			root = obj,
+			part = vis.part,
+			label = disp,
+			rarity = 100,
+			rarityName = "NormalDice",
+			x = vis.pos.X,
+			z = vis.pos.Z,
+			y = vis.pos.Y,
+			sz = vis.horizDim,
+		}, nil
+	end
+
+	-- 2. Check Small Gifts (GiftEpic, GiftRare, GiftLegendary, GiftCommon, red/blue gift, etc.)
+	if nLow:find("gift") or nLow:find("present") or nLow:find("box") or nLow:find("crate") or nLow:find("chest") then
+		if vis.horizDim > 26 then
+			return nil, "gift_too_large"
+		end
+		local rTier, rName = scoreGiftRarity(nLow, vis.labelLower, attrHint, vis.color)
+		local disp = vis.labelRaw ~= "" and vis.labelRaw or obj.Name
+		return {
+			kind = "gift",
+			root = obj,
+			part = vis.part,
+			label = disp,
+			rarity = rTier,
+			rarityName = rName,
+			x = vis.pos.X,
+			z = vis.pos.Z,
+			y = vis.pos.Y,
+			sz = vis.horizDim,
+		}, nil
+	end
+
+	return nil, "unrecognized_drop"
 end
 
--- Classify an item inside Workspace.PowerOrbs (trusts all active orbs inside the folder!)
+-- Classify an item inside Workspace.PowerOrbs:
+--   -> Promotes any small red/blue gift inside PowerOrbs to "gift" [P2] with rarity tier!
+--   -> All other active orbs become "powerup" [P3] (strictly below Normal Dice & Small Gifts).
 local function classifyPowerOrb(obj, mpY)
 	if not (obj:IsA("BasePart") or obj:IsA("Model")) then
 		return nil, "not_part_or_model"
@@ -957,54 +1070,48 @@ local function classifyPowerOrb(obj, mpY)
 	if not vis.visible then
 		return nil, "invisible"
 	end
-	if vis.labelLower ~= "" and strMatchesAny(vis.labelLower, IGNORED_TEXT_KEYWORDS) then
-		return nil, "ignored_text"
+	if vis.labelLower ~= "" and strMatchesAny(vis.labelLower, PAID_TEXT_KEYWORDS) then
+		return nil, "paid_text"
+	end
+	local attrs, attrHint = readAttrSummary(obj)
+	if hasPaidCostAttr(attrs) then
+		return nil, "paid_attr"
 	end
 
-	-- Prefer readable label: Billboard text -> Power/Type attribute -> Instance Name
-	local attrs, _ = readAttrSummary(obj)
-	local attrName = nil
-	if attrs then
-		attrName = attrs.Power or attrs.Type or attrs.OrbType or attrs.Name or attrs.Kind or attrs.Buff or attrs.Ability
-	end
+	local nLow = obj.Name:lower()
+	local attrName = attrs and (attrs.Power or attrs.Type or attrs.OrbType or attrs.Name or attrs.Kind or attrs.Buff or attrs.Ability or attrs.Rarity) or nil
 	local disp = (vis.labelRaw ~= "" and vis.labelRaw)
 		or (type(attrName) == "string" and attrName ~= "" and attrName)
 		or obj.Name
+	local dispLow = disp:lower()
 
+	-- If this PowerOrb is actually a small gift/present/rarity box, treat it as Priority #2 Gift!
+	local isGiftOrb = nLow:find("gift") or nLow:find("present") or dispLow:find("gift") or dispLow:find("present")
+	if isGiftOrb then
+		local rTier, rName = scoreGiftRarity(nLow, dispLow, attrHint, vis.color)
+		return {
+			kind = "gift",
+			root = obj,
+			part = vis.part,
+			label = disp,
+			rarity = rTier,
+			rarityName = rName,
+			x = vis.pos.X,
+			z = vis.pos.Z,
+			y = vis.pos.Y,
+			sz = vis.horizDim,
+		}, nil
+	end
+
+	-- Otherwise standard PowerOrb (shield, boost, speed, magnet, etc.) — Priority #3
+	local rTier, rName = scoreGiftRarity(nLow, dispLow, attrHint, vis.color)
 	return {
 		kind = "powerup",
 		root = obj,
 		part = vis.part,
 		label = disp,
-		x = vis.pos.X,
-		z = vis.pos.Z,
-		y = vis.pos.Y,
-		sz = vis.horizDim,
-	}, nil
-end
-
--- Classify a collectible Card inside CubeView (e.g. CubeView.Card)
-local function classifyCubeViewCard(obj, mpY)
-	if not (obj:IsA("BasePart") or obj:IsA("Model")) then
-		return nil, "not_part_or_model"
-	end
-	local vis = inspectPickupVisuals(obj)
-	if not vis or not vis.part then
-		return nil, "no_part"
-	end
-	local inArena, arenaReason = isInPlayableArena(vis.pos, mpY)
-	if not inArena then
-		return nil, arenaReason
-	end
-	if not vis.visible then
-		return nil, "invisible"
-	end
-	local disp = vis.labelRaw ~= "" and vis.labelRaw or "Card"
-	return {
-		kind = "powerup",
-		root = obj,
-		part = vis.part,
-		label = disp,
+		rarity = rTier,
+		rarityName = rName,
 		x = vis.pos.X,
 		z = vis.pos.Z,
 		y = vis.pos.Y,
@@ -1025,29 +1132,30 @@ local function installPickupWatcher()
 			return
 		end
 		local pName = par.Name
-		if pName == "GiftDrops" or pName == "PowerOrbs" or (pName == "CubeView" and desc.Name == "Card") then
+		if pName == "GiftDrops" or pName == "PowerOrbs" then
 			livePickupRegistry[desc] = true
-			pickupCache.t = 0 -- Instant refresh the frame a DiceNormal / PowerOrb / Card spawns!
+			pickupCache.t = 0
 		end
 	end)
 end
 
 local function scanWorldPickups(me)
 	local now = os.clock()
-	if not targetDice and not targetPowerups and not targetCards then
-		return {}, {}
+	if not targetDice and not targetGifts and not targetPowerups then
+		return {}, {}, {}
 	end
-	if now - pickupCache.t < 0.18 then
-		return pickupCache.dice, pickupCache.powerups
+	if now - pickupCache.t < 0.16 then
+		return pickupCache.dice, pickupCache.gifts, pickupCache.powerups
 	end
 
 	local mpY = me.Position.Y
 	local diceList = {}
+	local giftList = {}
 	local powerupList = {}
 	local seen = {}
 
-	-- 1. PRIORITY #1: Free white Dice ONLY from Workspace.GiftDrops (DiceNormal)
-	if targetDice then
+	-- 1. Scan Workspace.GiftDrops -> Free DiceNormal [P1] & Small Gifts [P2]
+	if targetDice or targetGifts then
 		local giftDrops = workspace:FindFirstChild("GiftDrops")
 		if giftDrops then
 			for _, ch in ipairs(giftDrops:GetChildren()) do
@@ -1055,62 +1163,48 @@ local function scanWorldPickups(me)
 					seen[ch] = true
 					local entry = classifyGiftDrop(ch, mpY)
 					if entry then
-						recordDiscoveredPickup("dice", ch, entry.label, Vector3.new(entry.x, entry.y, entry.z))
-						diceList[#diceList + 1] = entry
+						if entry.kind == "dice" and targetDice then
+							recordDiscoveredPickup("dice", ch, entry.label, Vector3.new(entry.x, entry.y, entry.z), entry.rarity)
+							diceList[#diceList + 1] = entry
+						elseif entry.kind == "gift" and targetGifts then
+							recordDiscoveredPickup("gift", ch, entry.label, Vector3.new(entry.x, entry.y, entry.z), entry.rarity)
+							giftList[#giftList + 1] = entry
+						end
 					end
 				end
 			end
 		end
 	end
 
-	-- 2. PRIORITY #2: Powerups directly from Workspace.PowerOrbs
-	if targetPowerups then
+	-- 2. Scan Workspace.PowerOrbs -> Any gift orbs promote to [P2], other orbs go to [P3]
+	if targetGifts or targetPowerups then
 		local powerOrbs = workspace:FindFirstChild("PowerOrbs")
 		if powerOrbs then
+			local function handleOrb(obj)
+				if seen[obj] then
+					return
+				end
+				seen[obj] = true
+				local entry = classifyPowerOrb(obj, mpY)
+				if not entry then
+					return
+				end
+				if entry.kind == "gift" and targetGifts then
+					recordDiscoveredPickup("gift", obj, entry.label, Vector3.new(entry.x, entry.y, entry.z), entry.rarity)
+					giftList[#giftList + 1] = entry
+				elseif entry.kind == "powerup" and targetPowerups then
+					recordDiscoveredPickup("powerup", obj, entry.label, Vector3.new(entry.x, entry.y, entry.z), entry.rarity)
+					powerupList[#powerupList + 1] = entry
+				end
+			end
+
 			for _, ch in ipairs(powerOrbs:GetChildren()) do
 				if ch:IsA("Folder") then
 					for _, sub in ipairs(ch:GetChildren()) do
-						if not seen[sub] then
-							seen[sub] = true
-							local entry = classifyPowerOrb(sub, mpY)
-							if entry then
-								recordDiscoveredPickup("powerup", sub, entry.label, Vector3.new(entry.x, entry.y, entry.z))
-								powerupList[#powerupList + 1] = entry
-							end
-						end
+						handleOrb(sub)
 					end
-				elseif not seen[ch] then
-					seen[ch] = true
-					local entry = classifyPowerOrb(ch, mpY)
-					if entry then
-						recordDiscoveredPickup("powerup", ch, entry.label, Vector3.new(entry.x, entry.y, entry.z))
-						powerupList[#powerupList + 1] = entry
-					end
-				end
-			end
-		end
-	end
-
-	-- 3. PRIORITY #2B: Collectible Cards in CubeView (explicitly skips Flow, Face, Aura_atom, Pointer, PartyPlate)
-	if targetCards then
-		local cv = view()
-		if cv then
-			for _, ch in ipairs(cv:GetChildren()) do
-				local nLow = ch.Name:lower()
-				if nLow == "card" and not seen[ch] then
-					seen[ch] = true
-					local entry = classifyCubeViewCard(ch, mpY)
-					if entry then
-						recordDiscoveredPickup("card", ch, entry.label, Vector3.new(entry.x, entry.y, entry.z))
-						powerupList[#powerupList + 1] = entry
-					end
-				elseif not CUBEVIEW_NON_PICKUP[nLow] and nLow:find("dice") and not strMatchesAny(nLow, PAID_OR_SKIP_DICE_PATTERNS) and not seen[ch] then
-					seen[ch] = true
-					local entry = classifyGiftDrop(ch, mpY)
-					if entry then
-						recordDiscoveredPickup("dice", ch, entry.label, Vector3.new(entry.x, entry.y, entry.z))
-						diceList[#diceList + 1] = entry
-					end
+				else
+					handleOrb(ch)
 				end
 			end
 		end
@@ -1118,27 +1212,37 @@ local function scanWorldPickups(me)
 
 	pickupCache.t = now
 	pickupCache.dice = diceList
+	pickupCache.gifts = giftList
 	pickupCache.powerups = powerupList
-	return diceList, powerupList
+	return diceList, giftList, powerupList
 end
 
 local function buildWorkspacePickupDebugDump(me)
 	local mpY = me and me.Position.Y or 0
-	local diceList, powerupList = {}, {}
+	local diceList, giftList, powerupList = {}, {}, {}
 	if me then
 		pickupCache.t = 0
-		diceList, powerupList = scanWorldPickups(me)
+		diceList, giftList, powerupList = scanWorldPickups(me)
 	end
 
 	local function summarizeEntry(e)
-		return { kind = e.kind, label = e.label, x = round1(e.x), y = round1(e.y), z = round1(e.z), sz = round1(e.sz) }
+		return {
+			kind = e.kind,
+			label = e.label,
+			rarity = e.rarity,
+			rarityName = e.rarityName,
+			x = round1(e.x),
+			y = round1(e.y),
+			z = round1(e.z),
+			sz = round1(e.sz),
+		}
 	end
 
-	local diceOut, powOut = {}, {}
+	local diceOut, giftOut, powOut = {}, {}, {}
 	for _, e in ipairs(diceList) do diceOut[#diceOut + 1] = summarizeEntry(e) end
+	for _, e in ipairs(giftList) do giftOut[#giftOut + 1] = summarizeEntry(e) end
 	for _, e in ipairs(powerupList) do powOut[#powOut + 1] = summarizeEntry(e) end
 
-	-- Detailed raw inspection of GiftDrops & PowerOrbs (shows exact skip reason if anything is filtered!)
 	local giftDropsRaw = {}
 	local gd = workspace:FindFirstChild("GiftDrops")
 	if gd then
@@ -1149,13 +1253,13 @@ local function buildWorkspacePickupDebugDump(me)
 			giftDropsRaw[#giftDropsRaw + 1] = {
 				name = ch.Name,
 				class = ch.ClassName,
-				accepted = entry ~= nil,
+				acceptedKind = entry and entry.kind or nil,
+				rarity = entry and entry.rarity or nil,
 				reason = reason,
 				label = vis and vis.labelRaw or nil,
 				pos = vis and { x = round1(vis.pos.X), y = round1(vis.pos.Y), z = round1(vis.pos.Z) } or nil,
 				horizDim = vis and round1(vis.horizDim) or nil,
-				vertDim = vis and round1(vis.vertDim) or nil,
-				visible = vis and vis.visible or false,
+				color = vis and vis.color and { round2(vis.color.R), round2(vis.color.G), round2(vis.color.B) } or nil,
 				attrs = attrs,
 			}
 		end
@@ -1172,14 +1276,13 @@ local function buildWorkspacePickupDebugDump(me)
 			powerOrbsRaw[#powerOrbsRaw + 1] = {
 				name = ch.Name,
 				class = ch.ClassName,
-				accepted = entry ~= nil,
+				acceptedKind = entry and entry.kind or nil,
+				rarity = entry and entry.rarity or nil,
 				reason = reason,
 				label = vis and vis.labelRaw or nil,
 				pos = vis and { x = round1(vis.pos.X), y = round1(vis.pos.Y), z = round1(vis.pos.Z) } or nil,
 				horizDim = vis and round1(vis.horizDim) or nil,
-				vertDim = vis and round1(vis.vertDim) or nil,
-				solidVis = vis and vis.anySolidVisible or false,
-				hasFx = vis and vis.hasFx or false,
+				color = vis and vis.color and { round2(vis.color.R), round2(vis.color.G), round2(vis.color.B) } or nil,
 				attrs = attrs,
 			}
 		end
@@ -1187,12 +1290,251 @@ local function buildWorkspacePickupDebugDump(me)
 
 	return {
 		scriptVersion = CONFIG.SCRIPT_VERSION,
+		strategyMode = currentStrategyMode,
+		leaderboardRank = currentLeaderboardRank,
+		hudLeaderboard = hudLeaderboardCache.topNames,
 		detectedDiceNow = diceOut,
+		detectedGiftsNow = giftOut,
 		detectedPowerupsNow = powOut,
 		giftDropsRaw = giftDropsRaw,
 		powerOrbsRaw = powerOrbsRaw,
 		discoveredThisSession = discoveredPickupsList,
 	}
+end
+
+-- =========================================================
+-- SHORTEST-TANGENT OBSTACLE BYPASS (Fastest Path to Dice / Gifts / #2-#4 Rivals!)
+-- Evaluates tightest left vs right tangent around blocking walls and commits to the shortest path!
+-- =========================================================
+local BYPASS_ANGLES_RAD = {
+	math.rad(15), math.rad(28), math.rad(42), math.rad(56),
+	math.rad(70), math.rad(85), math.rad(102), math.rad(120),
+}
+
+local function steerFastestToPoint(me, myStableSz, targetPart, goalPos, threatSnakes, threatHeads)
+	local w = genv.MERGE_WORLD
+	local mp = me.Position
+	local mpX, mpZ = mp.X, mp.Z
+	local gx, gz = goalPos.X, goalPos.Z
+	local dx, dz = gx - mpX, gz - mpZ
+	local dist = math.sqrt(dx * dx + dz * dz)
+	if dist < 0.05 then
+		return currentHeading
+	end
+	local ux, uz = dx / dist, dz / dist
+	local rawDir = Vector3.new(ux, 0, uz)
+
+	if targetPart ~= bypassTargetPart then
+		bypassTargetPart = targetPart
+		bypassSide = 0
+	end
+
+	if not w then
+		return rawDir
+	end
+
+	local myHalf = (myStableSz or me.Size.X) * 0.5 + 1.5
+	local stopEarly = math.min(dist * 0.35, myHalf * 0.65 + 4)
+
+	-- 1. If the direct line to goal is completely wall-free -> fly 100% straight!
+	if not isSegmentBlockedByWall(w, mpX, mpZ, gx, gz, myHalf, stopEarly) then
+		bypassSide = 0
+		return rawDir
+	end
+
+	-- 2. Obstacle blocks direct line -> find shortest-total-length tangent around left (+1) vs right (-1)
+	local hitD = wallClearanceLong(w, mpX, mpZ, ux, uz, myHalf, math.min(dist, 210))
+	local baseAng = math.atan2(uz, ux)
+	local probeLen = math.clamp(hitD + myHalf + 34, 65, math.min(dist, 185))
+
+	local bestCost = 1e18
+	local bestDir = nil
+	local bestSide = bypassSide
+
+	for _, side in ipairs({ 1, -1 }) do
+		for _, angOff in ipairs(BYPASS_ANGLES_RAD) do
+			local ang = baseAng + side * angOff
+			local rx, rz = math.cos(ang), math.sin(ang)
+			local clr = wallClearanceLong(w, mpX, mpZ, rx, rz, myHalf, probeLen)
+			if clr >= math.min(probeLen * 0.80, 48) then
+				local stepD = math.min(clr, probeLen)
+				local cx, cz = mpX + rx * stepD, mpZ + rz * stepD
+				local remD = math.sqrt((gx - cx) ^ 2 + (gz - cz) ^ 2)
+				local losClear = not isSegmentBlockedByWall(w, cx, cz, gx, gz, myHalf, stopEarly)
+
+				-- Penalize detours that push close to any lethal threat
+				local threatPen = 0
+				if #threatHeads > 0 then
+					for _, th in ipairs(threatHeads) do
+						if th.gap < fleeRadius + 160 then
+							local gCorner = math.sqrt((cx - th.x) ^ 2 + (cz - th.z) ^ 2) - (myHalf + th.half)
+							if gCorner < fleeRadius + 25 then
+								threatPen = threatPen + (fleeRadius + 25 - gCorner) * 14
+							end
+						end
+					end
+				end
+
+				-- Strong side-commitment (-48 studs) prevents left/right flip-flopping mid-detour!
+				local sideBonus = (bypassSide ~= 0 and side == bypassSide) and -48 or 0
+				local totalCost = stepD + remD + (losClear and 0 or 44) + threatPen + sideBonus
+				if totalCost < bestCost then
+					bestCost = totalCost
+					bestDir = Vector3.new(rx, 0, rz)
+					bestSide = side
+				end
+				break -- Found tightest clearing tangent on this side
+			end
+		end
+	end
+
+	if bestDir then
+		bypassSide = bestSide
+		return bestDir
+	end
+
+	return nil
+end
+
+-- =========================================================
+-- INTELLIGENT LEADERBOARD RANKER (#1 KING vs #2+ CLIMBER STRATEGY)
+-- Cross-checks Top Cubes! HUD leaderboard with live CubeView snake sizes!
+-- =========================================================
+local function readHudLeaderboard()
+	local now = os.clock()
+	if (now - hudLeaderboardCache.t) < 0.45 then
+		return hudLeaderboardCache.myRank, hudLeaderboardCache.topNames
+	end
+	hudLeaderboardCache.t = now
+
+	local myRank = nil
+	local topNames = {}
+
+	pcall(function()
+		local titleLbl = nil
+		for _, desc in ipairs(MS:GetDescendants()) do
+			if desc:IsA("TextLabel") and desc.Visible then
+				local t = desc.Text
+				if type(t) == "string" and t:lower():find("top cubes") then
+					titleLbl = desc
+					break
+				end
+			end
+		end
+		if not titleLbl then
+			return
+		end
+
+		local boardRoot = titleLbl.Parent
+		-- Climb one level if the title sits in a small header frame
+		if boardRoot and boardRoot.Parent and #boardRoot:GetDescendants() < 12 then
+			boardRoot = boardRoot.Parent
+		end
+		if not boardRoot then
+			return
+		end
+
+		local myUserLow = LP.Name:lower()
+		local myDispLow = LP.DisplayName:lower()
+		local rows = {}
+
+		for _, desc in ipairs(boardRoot:GetDescendants()) do
+			if desc:IsA("TextLabel") and desc.Visible and desc ~= titleLbl then
+				local txt = desc.Text
+				if type(txt) == "string" and txt ~= "" then
+					local clean = txt:gsub("<[^>]+>", ""):match("^%s*(.-)%s*$")
+					local low = clean:lower()
+					-- Ignore pure rank numbers ("1", "2") and pure score values ("19.8Oc", "1.2Oc")
+					if clean ~= "" and not low:find("top cubes") and not low:match("^%d+$") and not parseValueText(clean) then
+						rows[#rows + 1] = {
+							y = desc.AbsolutePosition.Y,
+							name = clean,
+							low = low,
+						}
+					end
+				end
+			end
+		end
+
+		table.sort(rows, function(a, b)
+			return a.y < b.y
+		end)
+
+		-- Deduplicate rows at virtually the same Y coordinate
+		local uniqueRows = {}
+		for _, r in ipairs(rows) do
+			local last = uniqueRows[#uniqueRows]
+			if not last or math.abs(r.y - last.y) > 8 then
+				uniqueRows[#uniqueRows + 1] = r
+			end
+		end
+
+		for rankIdx, r in ipairs(uniqueRows) do
+			topNames[rankIdx] = r.name
+			if r.low == "you" or r.low == myUserLow or r.low == myDispLow then
+				myRank = rankIdx
+			end
+		end
+	end)
+
+	hudLeaderboardCache.myRank = myRank
+	hudLeaderboardCache.topNames = topNames
+	return myRank, topNames
+end
+
+-- Assigns live rival rank (2, 3, 4, ...) to every edible snake and selects KING vs CLIMB mode!
+local function updateLeaderboardStrategy(me, myStableSz, threatHeads, preySnakes)
+	local hudRank, topNames = readHudLeaderboard()
+	local mySize = myStableSz or me.Size.X
+	local myExact = readExactCubeValue(me, true)
+
+	local biggerCount = 0
+	for _, th in ipairs(threatHeads) do
+		local strictlyBigger
+		if myExact and th.exact then
+			strictlyBigger = th.exact > myExact * 1.001
+		else
+			strictlyBigger = th.sz > mySize * 1.004
+		end
+		if strictlyBigger then
+			biggerCount = biggerCount + 1
+		end
+	end
+
+	-- Rank all edible full-prey snakes descending by real size/value (top rival = #2 when we are #1!)
+	local edibleRivals = {}
+	if preySnakes then
+		for _, sn in ipairs(preySnakes) do
+			sn.rivalRank = nil
+			if sn.fullPrey then
+				edibleRivals[#edibleRivals + 1] = sn
+			end
+		end
+	end
+
+	table.sort(edibleRivals, function(a, b)
+		if a.headExact and b.headExact and a.headExact ~= b.headExact then
+			return a.headExact > b.headExact
+		end
+		return a.headSize > b.headSize
+	end)
+
+	local worldRank = biggerCount + 1
+	local effectiveRank = hudRank and math.max(hudRank, worldRank) or worldRank
+	currentLeaderboardRank = effectiveRank
+
+	local rankBase = (effectiveRank == 1) and 1 or effectiveRank
+	for idx, sn in ipairs(edibleRivals) do
+		sn.rivalRank = rankBase + idx -- When we are #1: biggest edible rival = #2, next = #3, next = #4!
+	end
+
+	local isKing = smartLeaderboardStrategy
+		and (effectiveRank == 1)
+		and (biggerCount == 0)
+		and (#edibleRivals > 0)
+
+	currentStrategyMode = isKing and "KING" or "CLIMB"
+	return isKing, effectiveRank, edibleRivals, topNames
 end
 
 -- =========================================================
@@ -1333,9 +1675,14 @@ local function beginNewRound(me)
 			stalledDrops = 0,
 			estimatedKills = 0,
 			diceSec = 0,
+			giftSec = 0,
 			powerupSec = 0,
+			kingSec = 0,
+			climbSec = 0,
 			diceLocks = 0,
+			giftLocks = 0,
 			powerupLocks = 0,
+			rivalLocks = 0,
 			snakeLocks = 0,
 			cubeLocks = 0,
 			maxSpeedObserved = 0,
@@ -1398,6 +1745,8 @@ local function recordRoundTick(me, myStableSz, modeName, wantBoost, escDir, targ
 		st.turningSec = st.turningSec + dt
 	elseif modeName == "DICE" then
 		st.diceSec = st.diceSec + dt
+	elseif modeName == "GIFT" then
+		st.giftSec = st.giftSec + dt
 	elseif modeName == "POWERUP" then
 		st.powerupSec = st.powerupSec + dt
 	elseif modeName == "HUNT" then
@@ -1406,6 +1755,11 @@ local function recordRoundTick(me, myStableSz, modeName, wantBoost, escDir, targ
 		st.farmingSec = st.farmingSec + dt
 	else
 		st.cruisingSec = st.cruisingSec + dt
+	end
+	if currentStrategyMode == "KING" then
+		st.kingSec = st.kingSec + dt
+	else
+		st.climbSec = st.climbSec + dt
 	end
 
 	-- Capture one-time scalar snapshot of genv.MERGE_STATE so we can diagnose speed/boost mechanics
@@ -1449,8 +1803,12 @@ local function recordRoundTick(me, myStableSz, modeName, wantBoost, escDir, targ
 		if target then
 			if currentTargetKind == "dice" then
 				st.diceLocks = st.diceLocks + 1
+			elseif currentTargetKind == "gift" then
+				st.giftLocks = st.giftLocks + 1
 			elseif currentTargetKind == "powerup" then
 				st.powerupLocks = st.powerupLocks + 1
+			elseif currentTargetRivalRank >= 2 and currentTargetRivalRank <= 4 then
+				st.rivalLocks = st.rivalLocks + 1
 			elseif currentTargetIsSnake then
 				st.snakeLocks = st.snakeLocks + 1
 			else
@@ -1641,7 +1999,8 @@ local function finalizeAndSaveRound(reason, forceImmediate)
 			smartAutoPlay = godFarm,
 			targetDice = targetDice,
 			targetPowerups = targetPowerups,
-			targetCards = targetCards,
+			targetGifts = targetGifts,
+			smartLeaderboardStrategy = smartLeaderboardStrategy,
 			powerupRadius = powerupRadius,
 			huntSnakes = huntSnakes,
 			snipeBigTails = snipeBigTails,
@@ -1666,9 +2025,15 @@ local function finalizeAndSaveRound(reason, forceImmediate)
 			stalledDrops = st.stalledDrops,
 			estimatedKills = st.estimatedKills,
 			diceSec = round1(st.diceSec),
+			giftSec = round1(st.giftSec),
 			powerupSec = round1(st.powerupSec),
+			kingSec = round1(st.kingSec),
+			climbSec = round1(st.climbSec),
 			diceLocks = st.diceLocks,
+			giftLocks = st.giftLocks,
 			powerupLocks = st.powerupLocks,
+			rivalLocks = st.rivalLocks,
+			finalRank = currentLeaderboardRank,
 			snakeLocks = st.snakeLocks,
 			cubeLocks = st.cubeLocks,
 			maxSpeedObserved = round1(st.maxSpeedObserved),
@@ -2595,10 +2960,12 @@ end
 -- =========================================================
 -- FAST-GROWTH TARGETER (Corner-Safe + Anti-Hopping + Loot Vacuum)
 -- =========================================================
-local function scanTargets(me, myStableSz, radius, safe, threatSnakes, threatHeads, preySnakes, arena)
+local function scanTargets(me, myStableSz, radius, safe, threatSnakes, threatHeads, preySnakes, arena, isKingMode, myRank)
 	local v = view()
 	if not v then
 		currentTargetKind = "none"
+		currentTargetRoot = nil
+		currentTargetRivalRank = 0
 		return nil, nil, false, false, "Target: no view"
 	end
 
@@ -2610,82 +2977,246 @@ local function scanTargets(me, myStableSz, radius, safe, threatSnakes, threatHea
 	local myHalf = mySize * 0.5 + 1.4
 	local myExact = readExactCubeValue(me, true)
 	local maxEdibleCubeSize = mySize * 1.001
-	local snakeSearchRadius = math.min(math.max(radius, 340), 440)
+	local stratTag = isKingMode and "[KING #1]" or (myRank and myRank > 0 and ("[CLIMB #" .. myRank .. "]") or "[CLIMB]")
 	arena = arena or ((safe and #threatHeads > 0) and getArenaGeometry(w, mpX, mpZ, myHalf, me) or nil)
 
-	-- =========================================================
-	-- PRIORITY #1: DICE (x2 / x3 Size) — Unlimited Arena Range!
-	-- PRIORITY #2: POWERUPS / ITEMS (Shield, Speed, Magnet, etc.)
-	-- =========================================================
-	if targetDice or targetPowerups or targetCards then
-		local diceList, powerupList = scanWorldPickups(me)
+	local diceList, giftList, powerupList = {}, {}, {}
+	if targetDice or targetGifts or targetPowerups then
+		diceList, giftList, powerupList = scanWorldPickups(me)
+	end
 
-		-- PRIORITY #1: DICE
-		if targetDice and #diceList > 0 then
-			local bestDice, bestDiceD = nil, 1e9
-			for _, pk in ipairs(diceList) do
-				local banUntil = unreachableTargets[pk.part] or unreachableTargets[pk.root]
-				if not (banUntil and now < banUntil) then
-					local d = math.sqrt((pk.x - mpX) ^ 2 + (pk.z - mpZ) ^ 2)
-					-- Only skip a Dice if a lethal predator is literally camping right on top of it
-					local guarded = safe and #threatHeads > 0 and pointInThreatZone(pk.x, pk.z, myHalf, 4, threatSnakes, threatHeads)
-					if not guarded and d < bestDiceD then
-						bestDice = pk
-						bestDiceD = d
+	-- =========================================================
+	-- PRIORITY #1: FREE WHITE DICE (DiceNormal) — Full Arena Range!
+	-- =========================================================
+	if targetDice and #diceList > 0 then
+		local bestDice, bestDiceD = nil, 1e9
+		for _, pk in ipairs(diceList) do
+			local banUntil = unreachableTargets[pk.part] or unreachableTargets[pk.root]
+			if not (banUntil and now < banUntil) then
+				local d = math.sqrt((pk.x - mpX) ^ 2 + (pk.z - mpZ) ^ 2)
+				local guarded = safe and #threatHeads > 0 and pointInThreatZone(pk.x, pk.z, myHalf, 4, threatSnakes, threatHeads)
+				if not guarded and d < bestDiceD then
+					bestDice = pk
+					bestDiceD = d
+				end
+			end
+		end
+		if bestDice then
+			currentTarget = bestDice.part
+			currentTargetRoot = bestDice.root
+			currentTargetIsSnake = false
+			currentTargetKind = "dice"
+			currentTargetRivalRank = 0
+			local lbl = ("%s DICE [P1]: %s (d=%d)"):format(stratTag, bestDice.label, math.floor(bestDiceD))
+			return bestDice.part, Vector3.new(bestDice.x, mpY, bestDice.z), true, false, lbl
+		end
+	end
+
+	-- =========================================================
+	-- PRIORITY #2: SMALL GIFTS — Strictly Rarest -> Least Rarest!
+	-- =========================================================
+	if targetGifts and #giftList > 0 then
+		local bestGift = nil
+		local bestRarity = -1
+		local bestGiftD = 1e9
+		for _, pk in ipairs(giftList) do
+			local banUntil = unreachableTargets[pk.part] or unreachableTargets[pk.root]
+			if not (banUntil and now < banUntil) then
+				local d = math.sqrt((pk.x - mpX) ^ 2 + (pk.z - mpZ) ^ 2)
+				if d <= giftRadius then
+					local unsafe = safe
+						and #threatHeads > 0
+						and (
+							pointInThreatZone(pk.x, pk.z, myHalf, 8, threatSnakes, threatHeads)
+							or isTargetCornerTrap(pk.x, pk.z, arena, threatHeads)
+							or segmentBlockedByThreat(mpX, mpZ, pk.x, pk.z, myHalf, threatSnakes, threatHeads)
+						)
+					if not unsafe then
+						local r = pk.rarity or 2
+						-- Small hysteresis only within the SAME rarity tier (so a rarer gift ALWAYS wins!)
+						local effD = (pk.part == currentTarget) and (d * 0.80) or d
+						if (r > bestRarity) or (r == bestRarity and effD < bestGiftD) then
+							bestGift = pk
+							bestRarity = r
+							bestGiftD = effD
+						end
 					end
 				end
 			end
-			if bestDice then
-				currentTarget = bestDice.part
-				currentTargetIsSnake = false
-				currentTargetKind = "dice"
-				local lbl = ("DICE [P1]: %s (d=%d)"):format(bestDice.label, math.floor(bestDiceD))
-				return bestDice.part, Vector3.new(bestDice.x, mpY, bestDice.z), true, false, lbl
-			end
 		end
+		if bestGift then
+			local realD = math.sqrt((bestGift.x - mpX) ^ 2 + (bestGift.z - mpZ) ^ 2)
+			currentTarget = bestGift.part
+			currentTargetRoot = bestGift.root
+			currentTargetIsSnake = false
+			currentTargetKind = "gift"
+			currentTargetRivalRank = 0
+			local lbl = ("%s GIFT [P2 %s]: %s (d=%d)"):format(stratTag, bestGift.rarityName or "?", bestGift.label, math.floor(realD))
+			return bestGift.part, Vector3.new(bestGift.x, mpY, bestGift.z), true, false, lbl
+		end
+	end
 
-		-- PRIORITY #2: POWERUPS / ITEMS
-		if (targetPowerups or targetCards) and #powerupList > 0 then
-			local bestPow, bestPowScore = nil, -1e18
-			local bestPowD = 1e9
-			for _, pk in ipairs(powerupList) do
-				local banUntil = unreachableTargets[pk.part] or unreachableTargets[pk.root]
+	-- =========================================================
+	-- KING MODE (#1 ON LEADERBOARD): HUNT #2 -> #3 -> #4 RIVALS FULL-MAP!
+	-- (Immediately switches back to Climber Mode if anyone overtakes us!)
+	-- =========================================================
+	if isKingMode and huntSnakes and preySnakes then
+		-- Quick check: if we just killed a huge rival and massive high-tier loot cubes are right beside us (< 95 studs),
+		-- scoop them first so we don't leave giant Oc/Sp/Sx cubes behind!
+		local lootCube, lootScore = nil, -1
+		for _, c in ipairs(v:GetChildren()) do
+			if c.Name == "Cube" and c:IsA("BasePart") then
+				local banUntil = unreachableTargets[c]
 				if not (banUntil and now < banUntil) then
-					local d = math.sqrt((pk.x - mpX) ^ 2 + (pk.z - mpZ) ^ 2)
-					if d <= powerupRadius then
-						local unsafe = safe
-							and #threatHeads > 0
-							and (
-								pointInThreatZone(pk.x, pk.z, myHalf, 10, threatSnakes, threatHeads)
-								or isTargetCornerTrap(pk.x, pk.z, arena, threatHeads)
-								or segmentBlockedByThreat(mpX, mpZ, pk.x, pk.z, myHalf, threatSnakes, threatHeads)
-							)
-						if not unsafe then
-							local low = pk.label:lower()
-							local bonus = (low:find("shield") or low:find("speed") or low:find("boost") or low:find("x%d") or low:find("%d+x")) and 1.35 or 1.0
-							local sc = (bonus * 1000) / (d + 15)
-							if pk.part == currentTarget then
-								sc = sc * 1.5
-							end
-							if sc > bestPowScore then
-								bestPowScore = sc
-								bestPow = pk
-								bestPowD = d
+					local cp = c.Position
+					if cp.Y > -500 and cp.Y <= mpY + 18 and c.Size.X <= maxEdibleCubeSize and c.Size.X >= mySize * 0.72 then
+						local d = math.sqrt((cp.X - mpX) ^ 2 + (cp.Z - mpZ) ^ 2)
+						if d < 105 then
+							if not (w and isSegmentBlockedByWall(w, mpX, mpZ, cp.X, cp.Z, myHalf, c.Size.X * 0.25)) then
+								local sc = (c.Size.X * 100) / (d + 10)
+								if sc > lootScore then
+									lootScore = sc
+									lootCube = c
+								end
 							end
 						end
 					end
 				end
 			end
-			if bestPow then
-				currentTarget = bestPow.part
-				currentTargetIsSnake = false
-				currentTargetKind = "powerup"
-				local lbl = ("POWERUP [P2]: %s (d=%d)"):format(bestPow.label, math.floor(bestPowD))
-				return bestPow.part, Vector3.new(bestPow.x, mpY, bestPow.z), true, false, lbl
+		end
+		if lootCube then
+			local lcp = lootCube.Position
+			local ld = math.sqrt((lcp.X - mpX) ^ 2 + (lcp.Z - mpZ) ^ 2)
+			currentTarget = lootCube
+			currentTargetRoot = nil
+			currentTargetIsSnake = false
+			currentTargetKind = "cube"
+			currentTargetRivalRank = 0
+			local lbl = ("%s LOOT CUBE: sz %.1f (d=%d)"):format(stratTag, lootCube.Size.X, math.floor(ld))
+			return lootCube, Vector3.new(lcp.X, mpY, lcp.Z), true, false, lbl
+		end
+
+		-- Target top leaderboard rivals beneath us (#2, #3, #4, #5...) across the ENTIRE arena!
+		local bestRival, bestRivalScore = nil, -1e18
+		for _, sn in ipairs(preySnakes) do
+			if sn.fullPrey and sn.rivalRank and sn.rivalRank <= 6 then
+				local headSeg = nil
+				for _, seg in ipairs(sn.segs) do
+					if seg.part == sn.head then
+						headSeg = seg
+						break
+					end
+				end
+				if headSeg then
+					local banUntil = unreachableTargets[headSeg.part] or unreachableTargets[sn.model]
+					if not (banUntil and now < banUntil) then
+						local dx, dz = headSeg.x - mpX, headSeg.z - mpZ
+						local d = math.sqrt(dx * dx + dz * dz)
+						if d < 2200 then
+							local aimX, aimZ = computeInterceptXZ(w, mpX, mpZ, myHalf, headSeg.x, headSeg.z, headSeg.vx, headSeg.vz, d)
+							local unsafe = safe and #threatHeads > 0 and pointInThreatZone(aimX, aimZ, myHalf, 8, threatSnakes, threatHeads)
+							if not unsafe then
+								local rankWeight
+								if sn.rivalRank == 2 then
+									rankWeight = 16.0
+								elseif sn.rivalRank == 3 then
+									rankWeight = 9.5
+								elseif sn.rivalRank == 4 then
+									rankWeight = 5.5
+								else
+									rankWeight = 2.5
+								end
+								local ux = d > 0.01 and (dx / d) or 0
+								local uz = d > 0.01 and (dz / d) or 0
+								local receding = (headSeg.vx * ux) + (headSeg.vz * uz)
+								local chasePen = (d > 140 and receding > 25) and (receding * 1.4) or 0
+								local sc = (rankWeight * 1000) / (d + chasePen + 35)
+								-- Strong commit hysteresis on active rival chase so we finish cutting #2!
+								if headSeg.part == currentTarget then
+									sc = sc * (d < 120 and 2.1 or 1.45)
+								end
+								if sc > bestRivalScore then
+									bestRivalScore = sc
+									bestRival = {
+										part = headSeg.part,
+										root = sn.model,
+										rank = sn.rivalRank,
+										aimX = aimX,
+										aimZ = aimZ,
+										d = d,
+										sz = headSeg.sz,
+										exact = sn.headExact,
+										segCount = #sn.segs,
+									}
+								end
+							end
+						end
+					end
+				end
 			end
+		end
+
+		if bestRival then
+			currentTarget = bestRival.part
+			currentTargetRoot = bestRival.root
+			currentTargetIsSnake = true
+			currentTargetKind = "snake_head"
+			currentTargetRivalRank = bestRival.rank
+			local valStr = bestRival.exact and formatShort(bestRival.exact) or ("sz " .. ("%.1f"):format(bestRival.sz))
+			local lbl = ("%s HUNT #%d: %s (d=%d)"):format(stratTag, bestRival.rank, valStr, math.floor(bestRival.d))
+			return bestRival.part, Vector3.new(bestRival.aimX, mpY, bestRival.aimZ), true, true, lbl
 		end
 	end
 
+	-- =========================================================
+	-- PRIORITY #3: POWERORBS (Shield, Speed, Boost, Magnet — below Dice & Small Gifts)
+	-- =========================================================
+	if targetPowerups and #powerupList > 0 then
+		local bestPow, bestPowScore = nil, -1e18
+		local bestPowD = 1e9
+		for _, pk in ipairs(powerupList) do
+			local banUntil = unreachableTargets[pk.part] or unreachableTargets[pk.root]
+			if not (banUntil and now < banUntil) then
+				local d = math.sqrt((pk.x - mpX) ^ 2 + (pk.z - mpZ) ^ 2)
+				if d <= powerupRadius then
+					local unsafe = safe
+						and #threatHeads > 0
+						and (
+							pointInThreatZone(pk.x, pk.z, myHalf, 10, threatSnakes, threatHeads)
+							or isTargetCornerTrap(pk.x, pk.z, arena, threatHeads)
+							or segmentBlockedByThreat(mpX, mpZ, pk.x, pk.z, myHalf, threatSnakes, threatHeads)
+						)
+					if not unsafe then
+						local low = pk.label:lower()
+						local bonus = (low:find("shield") or low:find("speed") or low:find("boost") or low:find("x%d") or low:find("%d+x")) and 1.35 or 1.0
+						local sc = (bonus * 1000) / (d + 15)
+						if pk.part == currentTarget then
+							sc = sc * 1.4
+						end
+						if sc > bestPowScore then
+							bestPowScore = sc
+							bestPow = pk
+							bestPowD = d
+						end
+					end
+				end
+			end
+		end
+		if bestPow then
+			currentTarget = bestPow.part
+			currentTargetRoot = bestPow.root
+			currentTargetIsSnake = false
+			currentTargetKind = "powerup"
+			currentTargetRivalRank = 0
+			local lbl = ("%s ORB [P3]: %s (d=%d)"):format(stratTag, bestPow.label, math.floor(bestPowD))
+			return bestPow.part, Vector3.new(bestPow.x, mpY, bestPow.z), true, false, lbl
+		end
+	end
+
+	-- =========================================================
+	-- CLIMBER / STANDARD GROWTH: HIGH-TIER PREY SNAKES + BIG CUBE CLUSTERS
+	-- =========================================================
+	local snakeSearchRadius = math.min(math.max(radius, 340), 460)
 	local cands = {}
 	local exactCount = 0
 	local minSz = 1e9
@@ -2725,6 +3256,8 @@ local function scanTargets(me, myStableSz, radius, safe, threatSnakes, threatHea
 							cands[#cands + 1] = {
 								kind = "cube",
 								part = c,
+								root = nil,
+								rivalRank = 0,
 								x = cp.X,
 								z = cp.Z,
 								aimX = cp.X,
@@ -2777,7 +3310,7 @@ local function scanTargets(me, myStableSz, radius, safe, threatSnakes, threatHea
 				end
 
 				if headSeg then
-					local banUntil = unreachableTargets[headSeg.part]
+					local banUntil = unreachableTargets[headSeg.part] or unreachableTargets[sn.model]
 					if not (banUntil and now < banUntil) then
 						local dx, dz = headSeg.x - mpX, headSeg.z - mpZ
 						local d = math.sqrt(dx * dx + dz * dz)
@@ -2803,6 +3336,8 @@ local function scanTargets(me, myStableSz, radius, safe, threatSnakes, threatHea
 								cands[#cands + 1] = {
 									kind = "snake_head",
 									part = headSeg.part,
+									root = sn.model,
+									rivalRank = sn.rivalRank or 0,
 									x = headSeg.x,
 									z = headSeg.z,
 									aimX = aimX,
@@ -2842,6 +3377,8 @@ local function scanTargets(me, myStableSz, radius, safe, threatSnakes, threatHea
 										cands[#cands + 1] = {
 											kind = "snake_body",
 											part = seg.part,
+											root = sn.model,
+											rivalRank = sn.rivalRank or 0,
 											x = seg.x,
 											z = seg.z,
 											aimX = seg.x,
@@ -2878,6 +3415,8 @@ local function scanTargets(me, myStableSz, radius, safe, threatSnakes, threatHea
 									cands[#cands + 1] = {
 										kind = "tail_snipe",
 										part = seg.part,
+										root = sn.model,
+										rivalRank = 0,
 										x = seg.x,
 										z = seg.z,
 										aimX = seg.x,
@@ -2906,9 +3445,11 @@ local function scanTargets(me, myStableSz, radius, safe, threatSnakes, threatHea
 
 	if #cands == 0 then
 		currentTarget = nil
+		currentTargetRoot = nil
 		currentTargetIsSnake = false
 		currentTargetKind = "none"
-		return nil, nil, false, false, "Target: cruising open"
+		currentTargetRivalRank = 0
+		return nil, nil, false, false, stratTag .. " Cruising open"
 	end
 
 	lastExactRatio = exactCount / math.max(1, #cands)
@@ -3055,15 +3596,19 @@ local function scanTargets(me, myStableSz, radius, safe, threatSnakes, threatHea
 
 	if not bestItem then
 		currentTarget = nil
+		currentTargetRoot = nil
 		currentTargetIsSnake = false
 		currentTargetKind = "none"
-		return nil, nil, false, false, ("Cruising open (skipped %d wall/threat)"):format(wallSkipped)
+		currentTargetRivalRank = 0
+		return nil, nil, false, false, ("%s Cruising (skipped %d wall/threat)"):format(stratTag, wallSkipped)
 	end
 
 	local isSnake = bestItem.kind ~= "cube"
 	currentTarget = bestItem.part
+	currentTargetRoot = bestItem.root
 	currentTargetIsSnake = isSnake
 	currentTargetKind = bestItem.kind
+	currentTargetRivalRank = bestItem.rivalRank or 0
 
 	local targetIsBig = isSnake or ((bestItem.weight >= maxWeight * 0.28) and (bestItem.sz >= mySize * 0.55))
 	local valLabel = (useExact and bestItem.exact) and formatShort(bestItem.exact) or ("sz " .. ("%.1f"):format(bestItem.sz))
@@ -3077,29 +3622,35 @@ local function scanTargets(me, myStableSz, radius, safe, threatSnakes, threatHea
 	else
 		prefix = "Cube"
 	end
-	local label = ("%s: %s (d=%d, %s)"):format(prefix, valLabel, math.floor(bestItem.d), useExact and "exact" or "size")
+	local label = ("%s %s: %s (d=%d)"):format(stratTag, prefix, valLabel, math.floor(bestItem.d))
 	local aimPos = Vector3.new(bestItem.aimX, mpY, bestItem.aimZ)
 
 	return bestItem.part, aimPos, targetIsBig, isSnake, label
 end
 
 local targetCache = { t = 0 }
-local function cachedTargetScan(me, myStableSz, radius, safe, threatSnakes, threatHeads, preySnakes, arena)
+local function cachedTargetScan(me, myStableSz, radius, safe, threatSnakes, threatHeads, preySnakes, arena, isKingMode, myRank)
 	local now = os.clock()
 	local ttl = currentTargetIsSnake and 0.05 or 0.09
 	if
 		targetCache.me ~= me
 		or targetCache.safe ~= safe
 		or targetCache.radius ~= radius
-		or (targetCache.part and (not targetCache.part.Parent or (unreachableTargets[targetCache.part] and now < unreachableTargets[targetCache.part])))
+		or targetCache.king ~= isKingMode
+		or (targetCache.part and (
+			not targetCache.part.Parent
+			or (unreachableTargets[targetCache.part] and now < unreachableTargets[targetCache.part])
+			or (currentTargetRoot and unreachableTargets[currentTargetRoot] and now < unreachableTargets[currentTargetRoot])
+		))
 		or now - targetCache.t > ttl
 	then
-		local part, aimPos, big, isSnake, lbl = scanTargets(me, myStableSz, radius, safe, threatSnakes, threatHeads, preySnakes, arena)
+		local part, aimPos, big, isSnake, lbl = scanTargets(me, myStableSz, radius, safe, threatSnakes, threatHeads, preySnakes, arena, isKingMode, myRank)
 		targetCache = {
 			t = now,
 			me = me,
 			safe = safe,
 			radius = radius,
+			king = isKingMode,
 			part = part,
 			aimPos = aimPos,
 			big = big,
@@ -3113,54 +3664,93 @@ end
 -- =========================================================
 -- FAST ANTI-CIRCLE & STALLED-CHASE WATCHDOG
 -- =========================================================
+local function blacklistTargetAndRoot(target, root, expireClock)
+	if target then
+		unreachableTargets[target] = expireClock
+		pickupTouchedAt[target] = nil
+	end
+	if root then
+		unreachableTargets[root] = expireClock
+		pickupTouchedAt[root] = nil
+	end
+	currentTarget = nil
+	currentTargetRoot = nil
+	currentTargetIsSnake = false
+	currentTargetKind = "none"
+	currentTargetRivalRank = 0
+	lockPart = nil
+	lockPickupRoot = nil
+	lockTouchStartT = 0
+	bypassSide = 0
+	targetCache.t = 0
+	pickupCache.t = 0
+end
+
 local function updateCircleAndTargetWatchdog(me, myStableSz, target, isSnake, threatSnakes, threatHeads)
 	local now = os.clock()
 	local mp = me.Position
+	local myHalf = (myStableSz or me.Size.X) * 0.5
 
 	if target and target.Parent then
 		local dist = flat(target.Position - mp).Magnitude
-		local isPickup = (currentTargetKind == "dice" or currentTargetKind == "powerup")
+		local isPickup = (currentTargetKind == "dice" or currentTargetKind == "gift" or currentTargetKind == "powerup")
+		local isTopRival = (currentTargetRivalRank >= 2 and currentTargetRivalRank <= 4)
+
 		if target ~= lockPart then
 			lockPart = target
 			lockIsSnake = isSnake
 			lockIsPickup = isPickup
+			lockIsTopRival = isTopRival
+			lockPickupRoot = currentTargetRoot
 			lockStartT = now
 			lockBestDist = dist
 			lockLastProgressT = now
 			lockTouchStartT = 0
 		else
-			-- If we already reached a Dice/Powerup pad and it stays on the floor (e.g. cooldown / "growing in 6"),
-			-- release it after 1.6s of contact so we never circle an already-claimed pad!
-			if lockIsPickup and dist <= (myStableSz * 0.5 + 15) then
-				if lockTouchStartT == 0 then
-					lockTouchStartT = now
-				elseif (now - lockTouchStartT) > 1.6 then
-					unreachableTargets[target] = now + 9
-					currentTarget = nil
-					currentTargetIsSnake = false
-					currentTargetKind = "none"
-					lockPart = nil
-					lockTouchStartT = 0
-					targetCache.t = 0
+			-- =========================================================
+			-- ZERO-SPIN PICKUP COLLECTION LATCH (Fixes 4-5x spinning!)
+			-- =========================================================
+			if lockIsPickup then
+				local pHalf = math.min(math.max(target.Size.X, target.Size.Z) * 0.5, 14)
+				local touchDist = myHalf + pHalf + 7
+
+				-- 1. If Dice rolling/growing UI just appeared after we got near a Dice -> INSTANT release!
+				if currentTargetKind == "dice" and lockBestDist <= (touchDist + 24) and isDiceRollingUiActive() then
+					blacklistTargetAndRoot(target, lockPickupRoot, now + 26)
+					trailBuf = {}
 					return true
 				end
-			else
-				lockTouchStartT = 0
+
+				-- 2. Latch first contact timestamp (NEVER resets when our wide snake overshoots!)
+				local touchedT = pickupTouchedAt[target] or (lockPickupRoot and pickupTouchedAt[lockPickupRoot])
+				if not touchedT then
+					local directTouch = (dist <= touchDist)
+					local grazedAndPassed = (lockBestDist <= touchDist + 10) and (dist > lockBestDist + 5)
+					if directTouch or grazedAndPassed then
+						touchedT = now
+						pickupTouchedAt[target] = now
+						if lockPickupRoot then
+							pickupTouchedAt[lockPickupRoot] = now
+						end
+					end
+				end
+
+				-- 3. After just 0.18s post-touch (enough for server touch register), release IMMEDIATELY with ZERO circles!
+				if touchedT and (now - touchedT) >= 0.18 then
+					blacklistTargetAndRoot(target, lockPickupRoot, now + 22)
+					trailBuf = {}
+					return true
+				end
 			end
 
-			local stallLimit = lockIsPickup and 2.8 or (lockIsSnake and 1.6 or 1.5)
-			local totalLimit = lockIsPickup and 14.0 or (lockIsSnake and 4.2 or 3.6)
+			local stallLimit = lockIsTopRival and 3.2 or (lockIsPickup and 2.4 or (lockIsSnake and 1.6 or 1.5))
+			local totalLimit = lockIsTopRival and 11.0 or (lockIsPickup and 14.0 or (lockIsSnake and 4.2 or 3.6))
 			if dist < lockBestDist - 3.5 then
 				lockBestDist = dist
 				lockLastProgressT = now
 			elseif (now - lockLastProgressT > stallLimit) or (now - lockStartT > totalLimit) then
-				unreachableTargets[target] = now + (lockIsPickup and 8 or (lockIsSnake and 5 or 10))
-				currentTarget = nil
-				currentTargetIsSnake = false
-				currentTargetKind = "none"
-				lockPart = nil
-				lockTouchStartT = 0
-				targetCache.t = 0
+				local banDur = lockIsPickup and 12 or (lockIsSnake and 5 or 10)
+				blacklistTargetAndRoot(target, lockPickupRoot, now + banDur)
 				if activeRound then
 					activeRound.stats.stalledDrops = activeRound.stats.stalledDrops + 1
 				end
@@ -3169,16 +3759,18 @@ local function updateCircleAndTargetWatchdog(me, myStableSz, target, isSnake, th
 		end
 	else
 		lockPart = nil
+		lockPickupRoot = nil
 		lockTouchStartT = 0
 	end
 
-	if now - lastTrailT >= 0.18 then
+	-- Tight orbit detector (1.5s window; immediately drops both target & parent model so we never spin!)
+	if now - lastTrailT >= 0.15 then
 		lastTrailT = now
 		trailBuf[#trailBuf + 1] = { x = mp.X, z = mp.Z, t = now }
-		while #trailBuf > 0 and (now - trailBuf[1].t) > 1.8 do
+		while #trailBuf > 0 and (now - trailBuf[1].t) > 1.55 do
 			table.remove(trailBuf, 1)
 		end
-		if #trailBuf >= 8 then
+		if #trailBuf >= 7 then
 			local pathLen = 0
 			for i = 2, #trailBuf do
 				local dx = trailBuf[i].x - trailBuf[i - 1].x
@@ -3187,22 +3779,16 @@ local function updateCircleAndTargetWatchdog(me, myStableSz, target, isSnake, th
 			end
 			local first, last = trailBuf[1], trailBuf[#trailBuf]
 			local netDisp = math.sqrt((last.x - first.x) ^ 2 + (last.z - first.z) ^ 2)
-			if (pathLen > 22 and netDisp < 16) or (pathLen < 3.5) then
-				if target then
-					unreachableTargets[target] = now + 8
-				end
-				currentTarget = nil
-				currentTargetIsSnake = false
-				lockPart = nil
-				targetCache.t = 0
+			if (pathLen > 24 and netDisp < 17) or (pathLen < 3.5) then
+				blacklistTargetAndRoot(target, lockPickupRoot or currentTargetRoot, now + 12)
 				trailBuf = {}
 				if activeRound then
 					activeRound.stats.antiCircleCount = activeRound.stats.antiCircleCount + 1
 				end
-				local arena = getArenaGeometry(genv.MERGE_WORLD, mp.X, mp.Z, myStableSz * 0.5 + 1.8, me)
+				local arena = getArenaGeometry(genv.MERGE_WORLD, mp.X, mp.Z, myHalf + 1.8, me)
 				local openPref = arena.openMag > 1 and Vector3.new(arena.openUX, 0, arena.openUZ) or nil
 				antiCircleDir = pickBestSafeDir(me, myStableSz, openPref, threatSnakes, threatHeads)
-				antiCircleUntil = now + 0.9
+				antiCircleUntil = now + 0.70
 				return true
 			end
 		end
@@ -3317,9 +3903,10 @@ local function stepSteer()
 		end
 	end
 
-	-- 1. REAL-TIME snake & true arena geometry analysis EVERY Heartbeat
+	-- 1. REAL-TIME snake, arena geometry, and #1 Leaderboard strategy evaluation EVERY Heartbeat
 	local threatSnakes, threatHeads, preySnakes, inDanger, closestGap, threatCount = analyzeSnakes(me, myStableSz)
 	local arena = getArenaGeometry(genv.MERGE_WORLD, mp.X, mp.Z, myHalf, me)
+	local isKingMode, myRank = updateLeaderboardStrategy(me, myStableSz, threatHeads, preySnakes)
 
 	local dir = nil
 	local wantBoost = autoBoostOn or speedOn
@@ -3353,12 +3940,28 @@ local function stepSteer()
 	else
 		if playOn or godFarm then
 			local target, aimPos, targetIsBig, isSnake, lbl =
-				cachedTargetScan(me, myStableSz, scanRadius, godFarm, threatSnakes, threatHeads, preySnakes, arena)
+				cachedTargetScan(me, myStableSz, scanRadius, godFarm, threatSnakes, threatHeads, preySnakes, arena, isKingMode, myRank)
 			activeTarget = target
 			if updateCircleAndTargetWatchdog(me, myStableSz, target, isSnake, threatSnakes, threatHeads) then
-				dir = antiCircleDir or pickBestSafeDir(me, myStableSz, nil, threatSnakes, threatHeads)
-				lbl = "Switching target"
-				activeMode = "ANTI-CIRCLE"
+				-- Immediately re-scan for next target on this very frame (zero wasted pause after eating an item!)
+				local nextTarget, nextAim, _, nextIsSnake, nextLbl =
+					cachedTargetScan(me, myStableSz, scanRadius, godFarm, threatSnakes, threatHeads, preySnakes, arena, isKingMode, myRank)
+				if nextTarget and nextTarget.Parent then
+					activeTarget = nextTarget
+					local np = nextAim or nextTarget.Position
+					activeTargetDist = flat(nextTarget.Position - mp).Magnitude
+					dir = steerFastestToPoint(me, myStableSz, nextTarget, np, threatSnakes, threatHeads)
+						or pickBestSafeDir(me, myStableSz, dirTo(mp, np), threatSnakes, threatHeads)
+					lbl = nextLbl
+					activeMode = nextIsSnake and "HUNT" or (currentTargetKind == "dice" and "DICE" or (currentTargetKind == "gift" and "GIFT" or "CUBE"))
+				else
+					dir = antiCircleDir or pickBestSafeDir(me, myStableSz, currentHeading, threatSnakes, threatHeads)
+					lbl = "Switching target"
+					activeMode = "ANTI-CIRCLE"
+				end
+				if godFarm and alwaysBoostSmart then
+					wantBoost = true
+				end
 			elseif target and target.Parent then
 				local tp = target.Position
 				local liveDist = flat(tp - mp).Magnitude
@@ -3375,22 +3978,35 @@ local function stepSteer()
 					end
 				end
 
-				local isPickup = (currentTargetKind == "dice" or currentTargetKind == "powerup")
-				local rawDir = dirTo(mp, steerPoint)
-				if rawDir then
-					local w = genv.MERGE_WORLD
-					local blockedAhead = isPointBlocked(w, mp.X + rawDir.X * 16, mp.Z + rawDir.Z * 16, myHalf)
-						or isPointBlocked(w, mp.X + rawDir.X * 32, mp.Z + rawDir.Z * 32, myHalf)
-						or (isPickup and isPointBlocked(w, mp.X + rawDir.X * 52, mp.Z + rawDir.Z * 52, myHalf))
-					if blockedAhead then
-						dir = pickBestSafeDir(me, myStableSz, rawDir, threatSnakes, threatHeads)
-					else
-						dir = rawDir
+				local isPickup = (currentTargetKind == "dice" or currentTargetKind == "gift" or currentTargetKind == "powerup")
+				local isPriorityPath = isPickup or (currentTargetRivalRank >= 2 and currentTargetRivalRank <= 6)
+				local alreadyTouchedPickup = isPickup and (pickupTouchedAt[target] ~= nil or (currentTargetRoot and pickupTouchedAt[currentTargetRoot] ~= nil))
+
+				if alreadyTouchedPickup and currentHeading then
+					-- Drive cleanly straight through after contact for the brief 0.18s confirm (ZERO 180-deg whip-back!)
+					dir = currentHeading
+				elseif isPriorityPath then
+					-- Shortest-tangent direct bypass around internal walls for Dice, Small Gifts, PowerOrbs, and #2/#3/#4 rivals!
+					dir = steerFastestToPoint(me, myStableSz, target, steerPoint, threatSnakes, threatHeads)
+						or pickBestSafeDir(me, myStableSz, dirTo(mp, steerPoint), threatSnakes, threatHeads)
+				else
+					local rawDir = dirTo(mp, steerPoint)
+					if rawDir then
+						local w = genv.MERGE_WORLD
+						if isPointBlocked(w, mp.X + rawDir.X * 16, mp.Z + rawDir.Z * 16, myHalf)
+							or isPointBlocked(w, mp.X + rawDir.X * 32, mp.Z + rawDir.Z * 32, myHalf)
+						then
+							dir = pickBestSafeDir(me, myStableSz, rawDir, threatSnakes, threatHeads)
+						else
+							dir = rawDir
+						end
 					end
 				end
 
 				if currentTargetKind == "dice" then
 					activeMode = "DICE"
+				elseif currentTargetKind == "gift" then
+					activeMode = "GIFT"
 				elseif currentTargetKind == "powerup" then
 					activeMode = "POWERUP"
 				else
@@ -3399,11 +4015,11 @@ local function stepSteer()
 
 				if godFarm then
 					local baseBoost = wantBoost or alwaysBoostSmart or targetIsBig or isSnake or isPickup
-					if baseBoost and smartTurnBrake and not autoBoostOn and not speedOn and dir and currentHeading then
+					if baseBoost and smartTurnBrake and not alreadyTouchedPickup and not autoBoostOn and not speedOn and dir and currentHeading then
 						local alignDot = currentHeading.X * dir.X + currentHeading.Z * dir.Z
-						local brakeRange = isPickup and (42 + myStableSz * 2.0) or (70 + myStableSz * 2.5)
-						local closeRange = 26 + myStableSz * 1.5
-						if (liveDist < brakeRange and alignDot < 0.84) or (liveDist < closeRange and alignDot < 0.90) then
+						local brakeRange = isPickup and (34 + myStableSz * 1.1) or (70 + myStableSz * 2.5)
+						local closeRange = isPickup and (20 + myStableSz * 0.7) or (26 + myStableSz * 1.5)
+						if (liveDist < brakeRange and alignDot < 0.80) or (liveDist < closeRange and alignDot < 0.88) then
 							baseBoost = false
 							brakingForTurn = true
 							activeMode = "TURN"
@@ -3423,7 +4039,7 @@ local function stepSteer()
 			end
 			targetDebugText = brakingForTurn and (lbl .. " [TURN]") or lbl
 		elseif auraOn then
-			local t2, aim2, _, _, lbl2 = cachedTargetScan(me, myStableSz, auraR, false, threatSnakes, threatHeads, preySnakes, arena)
+			local t2, aim2, _, _, lbl2 = cachedTargetScan(me, myStableSz, auraR, false, threatSnakes, threatHeads, preySnakes, arena, false, myRank)
 			activeTarget = t2
 			if t2 and t2.Parent then
 				activeTargetDist = flat(t2.Position - mp).Magnitude
@@ -3541,7 +4157,7 @@ m3:CreateToggle({
 	end,
 })
 m3:CreateToggle({
-	Name = "Priority #1: Auto-target Free White Dice (DiceNormal)",
+	Name = "Priority #1: Free White Dice (DiceNormal, fastest path)",
 	Default = true,
 	Callback = function(on)
 		targetDice = on
@@ -3550,7 +4166,16 @@ m3:CreateToggle({
 	end,
 })
 m3:CreateToggle({
-	Name = "Priority #2: Auto-target PowerOrbs (shield/boost/etc.)",
+	Name = "Priority #2: Small Gifts (rarest -> least rarest)",
+	Default = true,
+	Callback = function(on)
+		targetGifts = on
+		pickupCache.t = 0
+		targetCache.t = 0
+	end,
+})
+m3:CreateToggle({
+	Name = "Priority #3: PowerOrbs (shield/boost/magnet)",
 	Default = true,
 	Callback = function(on)
 		targetPowerups = on
@@ -3559,19 +4184,18 @@ m3:CreateToggle({
 	end,
 })
 m3:CreateToggle({
-	Name = "Priority #2B: Auto-target Cards (CubeView.Card)",
+	Name = "Smart #1 Strategy (KING: hunt #2/#3/#4 | CLIMB: evade+grow)",
 	Default = true,
 	Callback = function(on)
-		targetCards = on
-		pickupCache.t = 0
+		smartLeaderboardStrategy = on
 		targetCache.t = 0
 	end,
 })
 m3:CreateSlider({
-	Name = "Powerup scan radius (Dice always scans full map)",
+	Name = "PowerOrb scan radius (Dice & Gifts scan full map)",
 	Min = 150,
-	Max = 1400,
-	Default = 600,
+	Max = 1200,
+	Default = 450,
 	Step = 50,
 	Callback = function(n)
 		powerupRadius = n
@@ -3808,7 +4432,7 @@ v1:CreateToggle({
 
 local pickupHl = {}
 v1:CreateToggle({
-	Name = "Dice & Powerup ESP (gold = Dice, cyan = Powerup)",
+	Name = "Dice/Gift/Orb ESP (gold=Dice, pink/red=Gift, cyan=Orb)",
 	Callback = function(on, active)
 		if not on then
 			for _, h in pairs(pickupHl) do
@@ -3820,38 +4444,28 @@ v1:CreateToggle({
 		while alive and active() do
 			local me = myCube()
 			if me then
-				local dList, pList = scanWorldPickups(me)
+				local dList, gList, pList = scanWorldPickups(me)
 				local seen = {}
-				for _, pk in ipairs(dList) do
-					local targetObj = pk.root or pk.part
-					if targetObj and targetObj.Parent then
-						seen[targetObj] = true
-						local h = pickupHl[targetObj]
-						if not h then
-							h = Instance.new("Highlight")
-							h.FillTransparency = 0.25
-							h.OutlineColor = Color3.fromRGB(255, 255, 255)
-							h.Parent = targetObj
-							pickupHl[targetObj] = h
+				local function tagList(list, fillCol, transp)
+					for _, pk in ipairs(list) do
+						local targetObj = pk.root or pk.part
+						if targetObj and targetObj.Parent then
+							seen[targetObj] = true
+							local h = pickupHl[targetObj]
+							if not h then
+								h = Instance.new("Highlight")
+								h.FillTransparency = transp
+								h.OutlineColor = Color3.fromRGB(255, 255, 255)
+								h.Parent = targetObj
+								pickupHl[targetObj] = h
+							end
+							h.FillColor = fillCol
 						end
-						h.FillColor = Color3.fromRGB(255, 210, 40)
 					end
 				end
-				for _, pk in ipairs(pList) do
-					local targetObj = pk.root or pk.part
-					if targetObj and targetObj.Parent then
-						seen[targetObj] = true
-						local h = pickupHl[targetObj]
-						if not h then
-							h = Instance.new("Highlight")
-							h.FillTransparency = 0.35
-							h.OutlineColor = Color3.fromRGB(255, 255, 255)
-							h.Parent = targetObj
-							pickupHl[targetObj] = h
-						end
-						h.FillColor = Color3.fromRGB(40, 220, 255)
-					end
-				end
+				tagList(dList, Color3.fromRGB(255, 215, 40), 0.22)
+				tagList(gList, Color3.fromRGB(255, 70, 170), 0.25)
+				tagList(pList, Color3.fromRGB(40, 220, 255), 0.38)
 				for obj, h in pairs(pickupHl) do
 					if not seen[obj] then
 						pcall(function() h:Destroy() end)
@@ -4001,14 +4615,15 @@ logSec:CreateButton({
 			pcall(copyFn, jsonStr)
 			N(
 				"Pickup Scan",
-				("Copied: %d dice, %d powerups (%d chars)"):format(
+				("Copied: %d dice, %d gifts, %d orbs (%d chars)"):format(
 					#dump.detectedDiceNow,
+					#dump.detectedGiftsNow,
 					#dump.detectedPowerupsNow,
 					#jsonStr
 				)
 			)
 		else
-			N("Pickup Scan", ("Found %d dice, %d powerups"):format(#dump.detectedDiceNow, #dump.detectedPowerupsNow))
+			N("Pickup Scan", ("Found %d dice, %d gifts, %d orbs"):format(#dump.detectedDiceNow, #dump.detectedGiftsNow, #dump.detectedPowerupsNow))
 		end
 	end,
 })
@@ -4115,7 +4730,8 @@ genv.MERGE_CLEANUP = function()
 	alive = false
 	playOn, godOn, auraOn, godFarm = false, false, false, false
 	autoBoostOn, speedOn = false, false
-	currentTarget, currentTargetIsSnake, currentHeading, prevHeadPos = nil, false, nil, nil
+	currentTarget, currentTargetRoot, currentTargetIsSnake, currentTargetKind, currentTargetRivalRank = nil, nil, false, "none", 0
+	currentHeading, prevHeadPos, bypassSide, bypassTargetPart = nil, nil, 0, nil
 	isFleeingState, lastFleeDir, orbitSign, jukeSide, jukeUntil, fleeLockUntil = false, nil, 0, 0, 0, 0
 	lockPart, antiCircleDir, antiCircleUntil = nil, nil, 0
 	trailBuf = {}
