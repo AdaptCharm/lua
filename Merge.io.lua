@@ -1,4 +1,4 @@
--- Merge.io — Standalone Merged Script (v17.1 — Fixed Dice UI & Bullseye Pickup + Smart Late-Game Priority + Real-Time [USER]/[BOT] Live Telemetry)
+-- Merge.io — Standalone Merged Script (v18.0 — Fixed Clamp Crash + Exact Cube Value Gate + Exponential Backoff on Bugged Dice + Clean [USER] Tagging)
 -- Replaces Skyline Network Loader + Loader Core + Merge.io.lua
 -- Load via: loadstring(game:HttpGet("https://raw.githubusercontent.com/AdaptCharm/lua/main/Merge.io.lua?t=" .. os.time()))()
 
@@ -6,7 +6,7 @@ local CONFIG = {
 	GAME_ID = 10780713236, -- Merge.io Universe/GameId
 	ENFORCE_GAME_ID = true,
 	UI_LIB_URL = "https://gitlab.com/skyline-network-team/skyline-network/-/raw/main/Skyline%20Network/Skyline%20Network%20UI.luau?ref_type=heads",
-	SCRIPT_VERSION = "17.1",
+	SCRIPT_VERSION = "18.0",
 	LOG_FOLDER = "MergeIO_Logs",
 	LOG_FILE = "MergeIO_Logs/rounds.json",
 	LIVE_LOG_FILE = "MergeIO_Logs/live_round.json",
@@ -460,6 +460,7 @@ ST.lockIsTopRival = false
 ST.lockPickupRoot = nil
 ST.lockTouchStartT = 0
 C.pickupTouchedAt = setmetatable({}, { __mode = "k" }) -- [part/root] = firstTouchClock (NEVER resets on overshoot!)
+C.pickupMissCount = setmetatable({}, { __mode = "k" }) -- [part/root] = consecutive miss count for exponential backoff
 ST.currentTargetRoot = nil
 ST.currentTargetRivalRank = 0
 ST.bypassSide = 0 -- +1 left, -1 right commitment for shortest-tangent obstacle navigation
@@ -1475,7 +1476,9 @@ function F.steerFastestToPoint(me, myStableSz, targetPart, goalPos, threatSnakes
 	-- 2. Obstacle blocks direct line -> find shortest-total-length tangent around left (+1) vs right (-1)
 	local hitD = F.wallClearanceLong(w, mpX, mpZ, ux, uz, myHalf, math.min(dist, 210))
 	local baseAng = math.atan2(uz, ux)
-	local probeLen = math.clamp(hitD + myHalf + 34, 65, math.min(dist, 185))
+	local maxProbe = math.max(20, math.min(dist, 185))
+	local minProbe = math.min(65, maxProbe)
+	local probeLen = math.clamp(hitD + myHalf + 34, minProbe, maxProbe)
 
 	local bestCost = 1e18
 	local bestDir = nil
@@ -1867,8 +1870,12 @@ function F.isUserInterveningNow(now)
 	if not botActive then
 		return true, "manual_control"
 	end
+	-- Keyboard steer keys are intentional user overrides; mobile touch drags while bot drives are camera pans (logged as touchCam)
 	if ST.lastUserInputT > 0 and (now - ST.lastUserInputT) <= 1.25 then
-		return true, ST.lastUserInputKind or "direct_input"
+		local k = ST.lastUserInputKind or ""
+		if k:sub(1, 4) == "key_" then
+			return true, k
+		end
 	end
 	return false, nil
 end
@@ -2146,7 +2153,7 @@ function F.beginNewRound(me)
 	F.resetLiveTelemetryFile(me)
 end
 
-function F.recordPickupOutcome(collected, kind, label, minDist, distNow, itemY, myY, mySz, travelSec, reason)
+function F.recordPickupOutcome(collected, kind, label, minDist, distNow, itemY, myY, mySz, travelSec, reason, extraDiag)
 	if not ST.activeRound then
 		return
 	end
@@ -2177,7 +2184,7 @@ function F.recordPickupOutcome(collected, kind, label, minDist, distNow, itemY, 
 		elseif kind == "powerup" then
 			st.orbsMissed = st.orbsMissed + 1
 		end
-		F.logRoundEvent("pickup_missed", {
+		local ev = {
 			kind = kind,
 			label = label ~= "" and label or kind,
 			minDist = F.round1(minDist or 0),
@@ -2187,7 +2194,13 @@ function F.recordPickupOutcome(collected, kind, label, minDist, distNow, itemY, 
 			mySz = F.round2(mySz or 0),
 			stillExists = true,
 			reason = reason or "still_present_after_pass",
-		})
+		}
+		if type(extraDiag) == "table" then
+			for k, v in pairs(extraDiag) do
+				ev[k] = v
+			end
+		end
+		F.logRoundEvent("pickup_missed", ev)
 	end
 end
 
@@ -2554,6 +2567,7 @@ function F.recordRoundTick(me, myStableSz, modeName, wantBoost, escDir, target, 
 				tLbl = frame.tLbl,
 				tDist = frame.tDist,
 				bodyGap = frame.bodyGap,
+				touchCam = ((not isUsrNow) and ST.lastUserInputT > 0 and (now - ST.lastUserInputT) <= 0.6) and true or nil,
 				threats = #topThreats > 0 and topThreats or nil,
 			}
 			-- Also attach nearest active Dice/Gift distance so we can diagnose any manual Dice/Gift takeover!
@@ -3794,9 +3808,13 @@ function F.scanTargets(me, myStableSz, radius, safe, threatSnakes, threatHeads, 
 						local d = math.sqrt((cp.X - mpX) ^ 2 + (cp.Z - mpZ) ^ 2)
 						if d < 105 then
 							local cEx = F.readExactCubeValue(c, false)
-							local highValLoot = (myExact and cEx)
-								and (cEx >= myExact / 32)
-								or (c.Size.X >= mySize * 0.84)
+							local highValLoot = false
+							if myExact and cEx then
+								-- NEVER fall back to Size.X when exact values are known (Size.X caps at ~28.8!)
+								highValLoot = (cEx >= myExact / 16)
+							elseif not (myExact and myExact >= 1e24) then
+								highValLoot = (c.Size.X >= mySize * 0.88)
+							end
 							if highValLoot and not (w and F.isSegmentBlockedByWall(w, mpX, mpZ, cp.X, cp.Z, myHalf, c.Size.X * 0.25)) then
 								local sc = (c.Size.X * 100) / (d + 10)
 								if sc > lootScore then
@@ -3978,9 +3996,12 @@ function F.scanTargets(me, myStableSz, radius, safe, threatSnakes, threatHeads, 
 							local ex = F.readExactCubeValue(c, false)
 							local sz = c.Size.X
 							if megaLateGame then
-								local worthIt = (myExact and ex)
-									and (ex >= myExact / 64)
-									or (sz >= mySize * 0.80)
+								local worthIt = false
+								if myExact and ex then
+									worthIt = (ex >= myExact / 32)
+								elseif not (myExact and myExact >= 1e24) then
+									worthIt = (sz >= mySize * 0.88)
+								end
 								if not worthIt then
 									continue
 								end
@@ -4448,6 +4469,10 @@ function F.updateCircleAndTargetWatchdog(me, myStableSz, target, isSnake, threat
 			ST.lockLastProgressT = now
 			ST.lockTouchStartT = 0
 			ST.diceUiWasActiveOnLock = (ST.currentTargetKind == "dice") and F.isDiceRollingUiActive() or false
+			-- Clear old trail history when locking a new pickup so a clean U-turn toward a Dice never triggers false anti-circle!
+			if isPickup then
+				C.trailBuf = {}
+			end
 		else
 			-- =========================================================
 			-- v17.0 TRUE BULLSEYE PICKUP VERIFICATION (Fixes premature Dice drops!)
@@ -4490,9 +4515,34 @@ function F.updateCircleAndTargetWatchdog(me, myStableSz, target, isSnake, threat
 						F.recordPickupOutcome(true, ST.lockPickupKind, ST.lockPickupLabel, ST.lockBestDist, dist, ST.lockPickupY, mp.Y, myStableSz, now - ST.lockStartT, "collected_verified")
 						F.blacklistTargetAndRoot(target, ST.lockPickupRoot, now + 24)
 					else
-						-- Still sitting on floor -> log exact miss diagnostics & apply SHORT 2.5s retry (never 26s!)
-						F.recordPickupOutcome(false, ST.lockPickupKind, ST.lockPickupLabel, ST.lockBestDist, dist, target.Position.Y, mp.Y, myStableSz, now - ST.lockStartT, "still_present_after_pass")
-						F.blacklistTargetAndRoot(target, ST.lockPickupRoot, now + 2.5)
+						-- Still sitting on floor -> exponential backoff:
+						-- 1st miss: short 3.0s retry (handles lag/warmup); 2nd+ miss: 60s ban (un-collectable/ghost Dice!)
+						local mKey = ST.lockPickupRoot or target
+						local misses = (C.pickupMissCount[mKey] or 0) + 1
+						C.pickupMissCount[mKey] = misses
+						local banSec = (misses >= 2) and 60.0 or 3.0
+						local pAttrs = F.readAttrSummary(ST.lockPickupRoot or target)
+						local partAttrs = (ST.lockPickupRoot and target ~= ST.lockPickupRoot) and F.readAttrSummary(target) or nil
+						F.recordPickupOutcome(
+							false,
+							ST.lockPickupKind,
+							ST.lockPickupLabel,
+							ST.lockBestDist,
+							dist,
+							target.Position.Y,
+							mp.Y,
+							myStableSz,
+							now - ST.lockStartT,
+							misses >= 2 and "uncollectable_blacklisted" or "still_present_after_pass",
+							{
+								missCount = misses,
+								banSec = banSec,
+								rootAttrs = pAttrs,
+								partAttrs = partAttrs,
+								canTouch = target:IsA("BasePart") and target.CanTouch or nil,
+							}
+						)
+						F.blacklistTargetAndRoot(target, ST.lockPickupRoot, now + banSec)
 					end
 					C.trailBuf = {}
 					return true
@@ -4546,7 +4596,9 @@ function F.updateCircleAndTargetWatchdog(me, myStableSz, target, isSnake, threat
 			end
 			local first, last = C.trailBuf[1], C.trailBuf[#C.trailBuf]
 			local netDisp = math.sqrt((last.x - first.x) ^ 2 + (last.z - first.z) ^ 2)
-			if (pathLen > 24 and netDisp < 17) or (pathLen < 3.5) then
+			-- Never abort a pickup chase with anti-circle if we are actively closing distance!
+			local activelyClosingPickup = ST.lockIsPickup and (now - ST.lockLastProgressT) < 0.70 and ST.lockBestDist > 22
+			if (not activelyClosingPickup) and ((pathLen > 24 and netDisp < 17) or (pathLen < 3.5)) then
 				local arena = F.getArenaGeometry(genv.MERGE_WORLD, mp.X, mp.Z, myHalf + 1.8, me)
 				local curDist = (target and target.Parent) and F.flat(target.Position - mp).Magnitude or -1
 				if ST.lockIsPickup and target and target.Parent then
