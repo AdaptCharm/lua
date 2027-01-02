@@ -1,4 +1,4 @@
--- Merge.io — Standalone Merged Script (v17.0 — Fixed Dice UI & Bullseye Pickup + Smart Late-Game Priority + Real-Time [USER]/[BOT] Live Telemetry)
+-- Merge.io — Standalone Merged Script (v17.1 — Fixed Dice UI & Bullseye Pickup + Smart Late-Game Priority + Real-Time [USER]/[BOT] Live Telemetry)
 -- Replaces Skyline Network Loader + Loader Core + Merge.io.lua
 -- Load via: loadstring(game:HttpGet("https://raw.githubusercontent.com/AdaptCharm/lua/main/Merge.io.lua?t=" .. os.time()))()
 
@@ -6,7 +6,7 @@ local CONFIG = {
 	GAME_ID = 10780713236, -- Merge.io Universe/GameId
 	ENFORCE_GAME_ID = true,
 	UI_LIB_URL = "https://gitlab.com/skyline-network-team/skyline-network/-/raw/main/Skyline%20Network/Skyline%20Network%20UI.luau?ref_type=heads",
-	SCRIPT_VERSION = "17.0",
+	SCRIPT_VERSION = "17.1",
 	LOG_FOLDER = "MergeIO_Logs",
 	LOG_FILE = "MergeIO_Logs/rounds.json",
 	LIVE_LOG_FILE = "MergeIO_Logs/live_round.json",
@@ -1250,7 +1250,6 @@ function F.classifyPowerOrb(obj, mpY)
 end
 
 function F.installPickupWatcher()
-F.installUserInputWatcher()
 	if ST.pickupAddedConn then
 		return
 	end
@@ -4921,6 +4920,7 @@ function F.ensureSteer()
 end
 F.ensureSteer()
 F.installPickupWatcher()
+F.installUserInputWatcher()
 
 do
 local Main = ST.Window:CreateTab({ Name = "Main", Icon = "rocket" })
@@ -5417,9 +5417,7 @@ logSec:CreateButton({
 			end
 		end
 		if not raw and #C.liveAllLines > 0 then
-			raw = table.concat(C.liveAllLines, "
-") .. "
-"
+			raw = table.concat(C.liveAllLines, "\n") .. "\n"
 		end
 		local copyFn = setclipboard or toclipboard
 		if raw and copyFn then
