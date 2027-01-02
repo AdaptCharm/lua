@@ -1,4 +1,4 @@
--- Merge.io — Standalone Merged Script (v11.0 — Collision-Break Rollout + Anti-Mouth 2x-Speed Juke + Fixed Pooled Threat Latch)
+-- Merge.io — Standalone Merged Script (v12.0 — Priority #1 Dice + Priority #2 Powerups + Collision-Break Rollout)
 -- Replaces Skyline Network Loader + Loader Core + Merge.io.lua
 -- Load via: loadstring(game:HttpGet("https://raw.githubusercontent.com/AdaptCharm/lua/main/Merge.io.lua?t=" .. os.time()))()
 
@@ -6,7 +6,7 @@ local CONFIG = {
 	GAME_ID = 10780713236, -- Merge.io Universe/GameId
 	ENFORCE_GAME_ID = true,
 	UI_LIB_URL = "https://gitlab.com/skyline-network-team/skyline-network/-/raw/main/Skyline%20Network/Skyline%20Network%20UI.luau?ref_type=heads",
-	SCRIPT_VERSION = "11.0",
+	SCRIPT_VERSION = "12.0",
 	LOG_FOLDER = "MergeIO_Logs",
 	LOG_FILE = "MergeIO_Logs/rounds.json",
 	MAX_STORED_ROUNDS = 50,
@@ -144,6 +144,9 @@ local SUFFIX = {
 	sp = 1e24,
 	oc = 1e27,
 	no = 1e30,
+	dc = 1e33,
+	ud = 1e36,
+	dd = 1e39,
 }
 local valCache = setmetatable({}, { __mode = "k" })
 
@@ -174,7 +177,19 @@ local function formatShort(n)
 	if not n or n ~= n then
 		return "?"
 	end
-	if n >= 1e21 then
+	if n >= 1e39 then
+		return ("%.1fDd"):format(n / 1e39)
+	elseif n >= 1e36 then
+		return ("%.1fUd"):format(n / 1e36)
+	elseif n >= 1e33 then
+		return ("%.1fDc"):format(n / 1e33)
+	elseif n >= 1e30 then
+		return ("%.1fNo"):format(n / 1e30)
+	elseif n >= 1e27 then
+		return ("%.1fOc"):format(n / 1e27)
+	elseif n >= 1e24 then
+		return ("%.1fSp"):format(n / 1e24)
+	elseif n >= 1e21 then
 		return ("%.1fSx"):format(n / 1e21)
 	elseif n >= 1e18 then
 		return ("%.1fQi"):format(n / 1e18)
@@ -354,6 +369,9 @@ end
 local playOn, godOn, auraOn, auraR, godFarm = false, false, false, 60, false
 local autoBoostOn, speedOn = false, false
 
+local targetDice = true -- PRIORITY #1: Immediately target any spawned Dice (x2/x3 Size) across the entire map
+local targetPowerups = true -- PRIORITY #2: Target map powerups/items (shield, boost, speed, magnet, etc.)
+local powerupRadius = 600 -- Max distance (studs) to detour for non-Dice powerups
 local huntSnakes = true -- Hunt & cut edible bots and real players
 local snipeBigTails = true -- Opportunistically bite safe tail segments of larger snakes
 local alwaysBoostSmart = true -- Always boost on straightaways for max growth speed
@@ -391,6 +409,8 @@ local lockIsSnake = false
 local lockStartT = 0
 local lockBestDist = 1e9
 local lockLastProgressT = 0
+local lockIsPickup = false
+local lockTouchStartT = 0
 local trailBuf = {}
 local lastTrailT = 0
 local antiCircleUntil = 0
@@ -629,6 +649,564 @@ local function getArenaGeometry(w, mpX, mpZ, myHalf, me)
 end
 
 -- =========================================================
+
+-- =========================================================
+-- PRIORITY #1 DICE & PRIORITY #2 POWERUP / ITEM SCANNER
+-- Works even when internal Roblox names vary (inspects names,
+-- BillboardGui/SurfaceGui text like "x3 Size", attributes, and folders).
+-- =========================================================
+local DICE_NAME_PATTERNS = {
+	"dice",
+	"^die$",
+	"_die$",
+	"^die_",
+	"sizemult",
+	"x2size",
+	"x3size",
+	"x4size",
+	"doublesize",
+	"triplesize",
+	"luckydice",
+	"bigdice",
+}
+
+local DICE_TEXT_PATTERNS = {
+	"dice",
+	"x%d+%s*size",
+	"%d+x%s*size",
+	"size%s*x%d+",
+	"size%s*%d+x",
+	"double%s*size",
+	"triple%s*size",
+}
+
+local POWERUP_KEYWORDS = {
+	"powerup", "power_up", "power%-up", "pickup", "pick_up",
+	"shield", "invincib", "bubble", "armor", "protect",
+	"speed", "turbo", "nitro", "boost", "sprint", "dash", "haste",
+	"magnet", "attract", "vacuum", "pull",
+	"freeze", "ice", "slow", "ghost", "invis", "phase",
+	"decoy", "clone", "star", "lightning", "bolt", "rocket",
+	"potion", "orb", "buff", "bonus", "mystery", "lucky",
+	"gift", "present", "chest", "crate", "frenzy", "rage",
+	"double", "triple", "multi", "giant", "mega", "grow",
+	"ability", "collectible", "gem", "coin", "diamond",
+}
+
+local PICKUP_FOLDER_KEYWORDS = {
+	"power", "pickup", "item", "dice", "buff", "bonus", "drop",
+	"collect", "ability", "orb", "event", "reward", "boost", "spawn", "perk",
+}
+
+local IGNORED_PROP_KEYWORDS = {
+	"baseplate", "floor", "ground", "wall", "border", "barrier",
+	"obstacle", "pillar", "tree", "fountain", "lobby", "shop", "store",
+	"leaderboard", "spawnlocation", "decor", "terrain", "camera", "sky",
+	"light", "building", "house", "ramp", "bridge", "fence", "sign",
+}
+
+local IGNORED_TEXT_KEYWORDS = {
+	"robux", "shop", "store", "buy", "skins", "vip", "gamepass",
+	"leaderboard", "top ", "discord", "group", "code", "coming soon",
+	"fountain", "teleport", "lobby", "play", "update", "invite",
+}
+
+local livePickupRegistry = setmetatable({}, { __mode = "k" }) -- [Instance] = true
+local discoveredPickupsMap = {}
+local discoveredPickupsList = {}
+local pickupCache = { t = 0, deepT = 0, dice = {}, powerups = {} }
+local pickupAddedConn = nil
+
+local function strMatchesAny(s, list)
+	if not s or s == "" then
+		return false
+	end
+	for i = 1, #list do
+		if s:find(list[i]) then
+			return true
+		end
+	end
+	return false
+end
+
+local function isInsidePlayerCharOrSnake(inst)
+	local cur = inst
+	while cur and cur ~= workspace do
+		if cur.Name == "Snake" then
+			return true
+		end
+		if cur:IsA("Model") and Players:GetPlayerFromCharacter(cur) then
+			return true
+		end
+		cur = cur.Parent
+	end
+	return false
+end
+
+local function readAllGuiTexts(inst)
+	local parts = {}
+	local hasVisibleGui = false
+	for _, desc in ipairs(inst:GetDescendants()) do
+		if desc:IsA("BillboardGui") or desc:IsA("SurfaceGui") then
+			if desc.Enabled ~= false then
+				hasVisibleGui = true
+			end
+		elseif desc:IsA("TextLabel") and desc.Visible then
+			local txt = desc.Text
+			if type(txt) == "string" and txt ~= "" then
+				local clean = txt:gsub("<[^>]+>", ""):gsub("%s+", " "):match("^%s*(.-)%s*$")
+				if clean and clean ~= "" then
+					parts[#parts + 1] = clean
+				end
+			end
+		end
+	end
+	if #parts == 0 then
+		return "", "", hasVisibleGui
+	end
+	local rawJoined = table.concat(parts, " | ")
+	return rawJoined, rawJoined:lower(), hasVisibleGui
+end
+
+local function readAttrHint(inst)
+	if not inst or type(inst.GetAttributes) ~= "function" then
+		return ""
+	end
+	local attrs = inst:GetAttributes()
+	local out = {}
+	for k, v in pairs(attrs) do
+		out[#out + 1] = tostring(k):lower()
+		if type(v) == "string" then
+			out[#out + 1] = v:lower()
+		end
+	end
+	return table.concat(out, " ")
+end
+
+local function extractPickupPartAndPos(obj)
+	if not obj or not obj.Parent then
+		return nil, nil, nil
+	end
+	if obj:IsA("BasePart") then
+		return obj, obj.Position, obj.Size
+	end
+	if obj:IsA("Model") then
+		local pp = obj.PrimaryPart
+		local visiblePart = nil
+		local bestScore = -1
+		local anyVisible = false
+		for _, d in ipairs(obj:GetDescendants()) do
+			if d:IsA("BasePart") then
+				local sz = d.Size
+				local maxDim = math.max(sz.X, sz.Y, sz.Z)
+				if d.Transparency < 0.95 then
+					anyVisible = true
+				end
+				-- Prefer compact visible core mesh over huge glowing floor rings
+				local sc = (d.Transparency < 0.95 and 100 or 0) + (maxDim <= 24 and 40 or 0) - maxDim * 0.5
+				if sc > bestScore then
+					bestScore = sc
+					visiblePart = d
+				end
+			end
+		end
+		local core = visiblePart or pp
+		if not core then
+			return nil, nil, nil
+		end
+		local okBox, _, ext = pcall(function()
+			return obj:GetBoundingBox()
+		end)
+		local sizeVec = (okBox and ext) or core.Size
+		return core, core.Position, sizeVec, anyVisible
+	end
+	return nil, nil, nil, false
+end
+
+local function recordDiscoveredPickup(kind, obj, labelRaw, pos)
+	if #discoveredPickupsList >= 40 then
+		return
+	end
+	local okFull, fullPath = pcall(function()
+		return obj:GetFullName()
+	end)
+	local key = kind .. "|" .. (obj.Name or "?") .. "|" .. (labelRaw or "")
+	if discoveredPickupsMap[key] then
+		return
+	end
+	discoveredPickupsMap[key] = true
+	discoveredPickupsList[#discoveredPickupsList + 1] = {
+		kind = kind,
+		name = obj.Name,
+		class = obj.ClassName,
+		label = labelRaw ~= "" and labelRaw or nil,
+		path = okFull and fullPath or obj.Name,
+		x = round1(pos.X),
+		z = round1(pos.Z),
+	}
+end
+
+-- Returns kind ("dice" | "powerup" | nil), label, corePart, pos, maxDim
+local function classifyCandidatePickup(obj, mpY, fromDedicatedFolder)
+	if not obj or not obj.Parent then
+		return nil
+	end
+	if not (obj:IsA("BasePart") or obj:IsA("Model")) then
+		return nil
+	end
+	if obj == Cam or obj:IsA("Terrain") then
+		return nil
+	end
+	if isInsidePlayerCharOrSnake(obj) then
+		return nil
+	end
+
+	local nameLower = obj.Name:lower()
+	-- Regular floor cubes in CubeView are handled by cube pathfinder unless they have a special label/attr
+	local isStandardCube = (nameLower == "cube" and obj.Parent and obj.Parent.Name == "CubeView")
+
+	local corePart, pos, sizeVec, modelAnyVisible = extractPickupPartAndPos(obj)
+	if not corePart or not pos then
+		return nil
+	end
+
+	-- Height filter: skip underground pooled items & skybox decorations
+	if pos.Y <= -400 or pos.Y > mpY + 30 then
+		return nil
+	end
+
+	-- Arena bounds filter (prevents chasing lobby/shop props outside the playable arena)
+	if trueBounds.valid then
+		local pad = 75
+		if pos.X < (trueBounds.minX - pad) or pos.X > (trueBounds.maxX + pad)
+			or pos.Z < (trueBounds.minZ - pad) or pos.Z > (trueBounds.maxZ + pad)
+		then
+			return nil
+		end
+	end
+
+	-- Size sanity filter: skip huge buildings, walls, floors, arena pads
+	local maxDim = math.max(sizeVec.X, sizeVec.Z)
+	if maxDim > 44 or sizeVec.Y > 44 then
+		return nil
+	end
+
+	-- Read GUI labels & attributes
+	local labelRaw, labelLower, hasVisibleGui = readAllGuiTexts(obj)
+
+	-- Visibility check: skip inactive/hidden spawners (Transparency >= 0.96 with no visible mesh or GUI)
+	local isVisible
+	if obj:IsA("Model") then
+		isVisible = modelAnyVisible or hasVisibleGui
+	else
+		isVisible = (corePart.Transparency < 0.96)
+			or hasVisibleGui
+			or (obj:FindFirstChildWhichIsA("Decal") ~= nil)
+			or (obj:FindFirstChildWhichIsA("ParticleEmitter") ~= nil)
+	end
+	if not isVisible then
+		return nil
+	end
+
+	-- Ignore shop/UI/sign boards
+	if labelLower ~= "" and strMatchesAny(labelLower, IGNORED_TEXT_KEYWORDS) then
+		return nil
+	end
+
+	local attrHint = readAttrHint(obj)
+	local isPropName = strMatchesAny(nameLower, IGNORED_PROP_KEYWORDS)
+
+	-- 1. DICE CHECK (PRIORITY #1)
+	local isDice = strMatchesAny(nameLower, DICE_NAME_PATTERNS)
+		or strMatchesAny(labelLower, DICE_TEXT_PATTERNS)
+		or attrHint:find("dice") ~= nil
+		or attrHint:find("sizemult") ~= nil
+
+	if isDice then
+		local disp = labelRaw ~= "" and labelRaw or obj.Name
+		return "dice", disp, corePart, pos, maxDim
+	end
+
+	if isStandardCube then
+		return nil
+	end
+
+	-- 2. POWERUP / ITEM CHECK (PRIORITY #2)
+	local hasPowerupName = (not isPropName) and strMatchesAny(nameLower, POWERUP_KEYWORDS)
+	local hasPowerupText = labelLower ~= "" and (
+		strMatchesAny(labelLower, POWERUP_KEYWORDS)
+		or labelLower:find("x%d") ~= nil
+		or labelLower:find("%d+x") ~= nil
+	)
+	local hasPowerupAttr = attrHint ~= "" and strMatchesAny(attrHint, POWERUP_KEYWORDS)
+
+	if hasPowerupName or hasPowerupText or hasPowerupAttr then
+		local disp = labelRaw ~= "" and labelRaw or obj.Name
+		return "powerup", disp, corePart, pos, maxDim
+	end
+
+	-- 3. DEDICATED FOLDER FALLBACK (catches unknown powerup names inside Powerups/Pickups/Items/CubeView!)
+	if fromDedicatedFolder and not isPropName then
+		-- Require reasonable collectible dimensions (avoid tiny particles or giant map props)
+		if maxDim >= 1.2 and maxDim <= 28 then
+			local disp = labelRaw ~= "" and labelRaw or obj.Name
+			return "powerup", disp, corePart, pos, maxDim
+		end
+	end
+
+	return nil
+end
+
+local function promoteToPickupRoot(desc)
+	if not desc or not desc.Parent or desc == workspace then
+		return nil
+	end
+	if isInsidePlayerCharOrSnake(desc) then
+		return nil
+	end
+	if desc.Name == "Cube" and desc.Parent.Name == "CubeView" then
+		return nil
+	end
+	-- Climb to the enclosing Model (if compact/pickup-like) or BasePart
+	local cur = desc
+	if cur:IsA("TextLabel") or cur:IsA("BillboardGui") or cur:IsA("SurfaceGui") then
+		cur = cur:FindFirstAncestorWhichIsA("Model") or cur:FindFirstAncestorWhichIsA("BasePart")
+	elseif cur:IsA("BasePart") and cur.Parent and cur.Parent:IsA("Model") and cur.Parent ~= workspace then
+		local pn = cur.Parent.Name:lower()
+		if not strMatchesAny(pn, IGNORED_PROP_KEYWORDS) and pn ~= "workspace" and pn ~= "map" and pn ~= "world" and pn ~= "arena" then
+			cur = cur.Parent
+		end
+	end
+	if cur and (cur:IsA("Model") or cur:IsA("BasePart")) and cur ~= workspace and cur ~= Cam then
+		return cur
+	end
+	return nil
+end
+
+local function installPickupWatcher()
+	if pickupAddedConn then
+		return
+	end
+	pickupAddedConn = workspace.DescendantAdded:Connect(function(desc)
+		if not alive then
+			return
+		end
+		if not (desc:IsA("BillboardGui") or desc:IsA("SurfaceGui") or desc:IsA("Model") or desc:IsA("BasePart")) then
+			return
+		end
+		if desc.Name == "Cube" or desc.Name == "Snake" then
+			return
+		end
+		local root = promoteToPickupRoot(desc)
+		if not root then
+			return
+		end
+		local nLow = root.Name:lower()
+		local pLow = root.Parent and root.Parent.Name:lower() or ""
+		local interesting = desc:IsA("BillboardGui")
+			or strMatchesAny(nLow, DICE_NAME_PATTERNS)
+			or strMatchesAny(nLow, POWERUP_KEYWORDS)
+			or strMatchesAny(pLow, PICKUP_FOLDER_KEYWORDS)
+			or (root.Parent and root.Parent.Name == "CubeView" and root.Name ~= "Cube" and root.Name ~= "Snake")
+		if interesting then
+			livePickupRegistry[root] = true
+			pickupCache.t = 0 -- Instant refresh on next frame when a Dice/Powerup spawns!
+		end
+	end)
+end
+
+local function scanWorldPickups(me)
+	local now = os.clock()
+	if not targetDice and not targetPowerups then
+		return {}, {}
+	end
+	if now - pickupCache.t < 0.22 then
+		return pickupCache.dice, pickupCache.powerups
+	end
+
+	local mpY = me.Position.Y
+	local diceList = {}
+	local powerupList = {}
+	local seen = {}
+
+	local function consider(obj, fromDedicated)
+		if not obj or seen[obj] then
+			return
+		end
+		seen[obj] = true
+		local kind, disp, corePart, pos, maxDim = classifyCandidatePickup(obj, mpY, fromDedicated)
+		if not kind then
+			return
+		end
+		if seen[corePart] then
+			return
+		end
+		seen[corePart] = true
+		recordDiscoveredPickup(kind, obj, disp, pos)
+		local entry = {
+			kind = kind,
+			root = obj,
+			part = corePart,
+			label = disp,
+			x = pos.X,
+			z = pos.Z,
+			y = pos.Y,
+			sz = maxDim,
+		}
+		if kind == "dice" then
+			diceList[#diceList + 1] = entry
+		else
+			powerupList[#powerupList + 1] = entry
+		end
+	end
+
+	-- 1. Check live registry (instant catches from DescendantAdded + previous deep scans)
+	for obj in pairs(livePickupRegistry) do
+		if obj and obj.Parent then
+			local pLow = obj.Parent.Name:lower()
+			local isDed = strMatchesAny(pLow, PICKUP_FOLDER_KEYWORDS) or (obj.Parent.Name == "CubeView")
+			consider(obj, isDed)
+		else
+			livePickupRegistry[obj] = nil
+		end
+	end
+
+	-- 2. Scan CubeView for any non-Cube, non-Snake objects (very common in Merge.io!)
+	local cv = view()
+	if cv then
+		for _, ch in ipairs(cv:GetChildren()) do
+			if ch.Name ~= "Cube" and ch.Name ~= "Snake" then
+				if ch:IsA("Folder") then
+					for _, sub in ipairs(ch:GetChildren()) do
+						consider(sub, true)
+					end
+				else
+					consider(ch, true)
+				end
+			end
+		end
+	end
+
+	-- 3. Scan top-level workspace children & dedicated pickup folders
+	local doDeepDiscovery = (now - pickupCache.deepT) >= 1.5
+	if doDeepDiscovery then
+		pickupCache.deepT = now
+	end
+
+	for _, ch in ipairs(workspace:GetChildren()) do
+		if ch ~= Cam and ch ~= cv and not ch:IsA("Terrain") then
+			local cLow = ch.Name:lower()
+			if ch:IsA("Folder") or ch:IsA("Model") then
+				if Players:GetPlayerFromCharacter(ch) then
+					continue
+				end
+				if strMatchesAny(cLow, PICKUP_FOLDER_KEYWORDS) then
+					for _, sub in ipairs(ch:GetChildren()) do
+						if sub:IsA("Folder") then
+							for _, sub2 in ipairs(sub:GetChildren()) do
+								livePickupRegistry[sub2] = true
+								consider(sub2, true)
+							end
+						else
+							livePickupRegistry[sub] = true
+							consider(sub, true)
+						end
+					end
+				elseif ch:IsA("Model") then
+					-- Could be a Dice/Powerup Model directly in workspace
+					consider(ch, false)
+					-- Periodic deep BillboardGui/named-child discovery inside World/Map/Arena containers
+					if doDeepDiscovery and not strMatchesAny(cLow, IGNORED_PROP_KEYWORDS) then
+						local checked = 0
+						for _, d in ipairs(ch:GetDescendants()) do
+							checked = checked + 1
+							if checked > 650 then
+								break
+							end
+							if d:IsA("BillboardGui") or d:IsA("SurfaceGui") then
+								local root = promoteToPickupRoot(d)
+								if root then
+									livePickupRegistry[root] = true
+									consider(root, false)
+								end
+							elseif (d:IsA("Model") or d:IsA("BasePart")) then
+								local dLow = d.Name:lower()
+								if strMatchesAny(dLow, DICE_NAME_PATTERNS) or strMatchesAny(dLow, POWERUP_KEYWORDS) then
+									livePickupRegistry[d] = true
+									consider(d, false)
+								end
+							end
+						end
+					end
+				elseif doDeepDiscovery then
+					-- Generic Folder (e.g. Map / World / Effects / Gameplay): scan up to 650 descendants for Dice/Powerups
+					local checked = 0
+					for _, d in ipairs(ch:GetDescendants()) do
+						checked = checked + 1
+						if checked > 650 then
+							break
+						end
+						if d:IsA("BillboardGui") or d:IsA("SurfaceGui") then
+							local root = promoteToPickupRoot(d)
+							if root then
+								livePickupRegistry[root] = true
+								consider(root, false)
+							end
+						elseif (d:IsA("Model") or d:IsA("BasePart")) then
+							local dLow = d.Name:lower()
+							if strMatchesAny(dLow, DICE_NAME_PATTERNS) or strMatchesAny(dLow, POWERUP_KEYWORDS) then
+								livePickupRegistry[d] = true
+								consider(d, false)
+							end
+						end
+					end
+				end
+			elseif ch:IsA("BasePart") then
+				consider(ch, false)
+			end
+		end
+	end
+
+	pickupCache.t = now
+	pickupCache.dice = diceList
+	pickupCache.powerups = powerupList
+	return diceList, powerupList
+end
+
+local function buildWorkspacePickupDebugDump(me)
+	local diceList, powerupList = {}, {}
+	if me then
+		pickupCache.t = 0
+		pickupCache.deepT = 0
+		diceList, powerupList = scanWorldPickups(me)
+	end
+	local wsChildren = {}
+	for _, ch in ipairs(workspace:GetChildren()) do
+		if ch ~= Cam and not ch:IsA("Terrain") then
+			wsChildren[#wsChildren + 1] = ("%s (%s, #%d)"):format(ch.Name, ch.ClassName, #ch:GetChildren())
+		end
+	end
+	local cvNonStd = {}
+	local cv = view()
+	if cv then
+		local counts = {}
+		for _, ch in ipairs(cv:GetChildren()) do
+			counts[ch.Name] = (counts[ch.Name] or 0) + 1
+		end
+		for name, cnt in pairs(counts) do
+			cvNonStd[#cvNonStd + 1] = ("%s: %d"):format(name, cnt)
+		end
+	end
+	return {
+		detectedDiceNow = diceList,
+		detectedPowerupsNow = powerupList,
+		discoveredThisSession = discoveredPickupsList,
+		workspaceChildren = wsChildren,
+		cubeViewSummary = cvNonStd,
+	}
+end
+
+-- =========================================================
 -- BLACK-BOX FLIGHT RECORDER & PERSISTENT JSON ROUND LOGGER
 -- =========================================================
 local fsSupported = (type(writefile) == "function" and type(readfile) == "function")
@@ -765,6 +1343,10 @@ local function beginNewRound(me)
 			antiCircleCount = 0,
 			stalledDrops = 0,
 			estimatedKills = 0,
+			diceSec = 0,
+			powerupSec = 0,
+			diceLocks = 0,
+			powerupLocks = 0,
 			snakeLocks = 0,
 			cubeLocks = 0,
 			maxSpeedObserved = 0,
@@ -825,6 +1407,10 @@ local function recordRoundTick(me, myStableSz, modeName, wantBoost, escDir, targ
 		st.antiCircleSec = st.antiCircleSec + dt
 	elseif modeName == "TURN" then
 		st.turningSec = st.turningSec + dt
+	elseif modeName == "DICE" then
+		st.diceSec = st.diceSec + dt
+	elseif modeName == "POWERUP" then
+		st.powerupSec = st.powerupSec + dt
 	elseif modeName == "HUNT" then
 		st.huntingSec = st.huntingSec + dt
 	elseif modeName == "CUBE" then
@@ -872,7 +1458,11 @@ local function recordRoundTick(me, myStableSz, modeName, wantBoost, escDir, targ
 			st.estimatedKills = st.estimatedKills + 1
 		end
 		if target then
-			if currentTargetIsSnake then
+			if currentTargetKind == "dice" then
+				st.diceLocks = st.diceLocks + 1
+			elseif currentTargetKind == "powerup" then
+				st.powerupLocks = st.powerupLocks + 1
+			elseif currentTargetIsSnake then
 				st.snakeLocks = st.snakeLocks + 1
 			else
 				st.cubeLocks = st.cubeLocks + 1
@@ -1060,6 +1650,9 @@ local function finalizeAndSaveRound(reason, forceImmediate)
 		},
 		settings = {
 			smartAutoPlay = godFarm,
+			targetDice = targetDice,
+			targetPowerups = targetPowerups,
+			powerupRadius = powerupRadius,
 			huntSnakes = huntSnakes,
 			snipeBigTails = snipeBigTails,
 			alwaysBoostSmart = alwaysBoostSmart,
@@ -1082,6 +1675,10 @@ local function finalizeAndSaveRound(reason, forceImmediate)
 			antiCircleCount = st.antiCircleCount,
 			stalledDrops = st.stalledDrops,
 			estimatedKills = st.estimatedKills,
+			diceSec = round1(st.diceSec),
+			powerupSec = round1(st.powerupSec),
+			diceLocks = st.diceLocks,
+			powerupLocks = st.powerupLocks,
 			snakeLocks = st.snakeLocks,
 			cubeLocks = st.cubeLocks,
 			maxSpeedObserved = round1(st.maxSpeedObserved),
@@ -1089,6 +1686,7 @@ local function finalizeAndSaveRound(reason, forceImmediate)
 			exactValueRatio = round2(lastExactRatio),
 		},
 		stateSnapshot = r.stateSnapshot,
+		discoveredPickups = discoveredPickupsList,
 		deathReplay = replayOut,
 	}
 
@@ -2025,6 +2623,79 @@ local function scanTargets(me, myStableSz, radius, safe, threatSnakes, threatHea
 	local snakeSearchRadius = math.min(math.max(radius, 340), 440)
 	arena = arena or ((safe and #threatHeads > 0) and getArenaGeometry(w, mpX, mpZ, myHalf, me) or nil)
 
+	-- =========================================================
+	-- PRIORITY #1: DICE (x2 / x3 Size) — Unlimited Arena Range!
+	-- PRIORITY #2: POWERUPS / ITEMS (Shield, Speed, Magnet, etc.)
+	-- =========================================================
+	if targetDice or targetPowerups then
+		local diceList, powerupList = scanWorldPickups(me)
+
+		-- PRIORITY #1: DICE
+		if targetDice and #diceList > 0 then
+			local bestDice, bestDiceD = nil, 1e9
+			for _, pk in ipairs(diceList) do
+				local banUntil = unreachableTargets[pk.part] or unreachableTargets[pk.root]
+				if not (banUntil and now < banUntil) then
+					local d = math.sqrt((pk.x - mpX) ^ 2 + (pk.z - mpZ) ^ 2)
+					-- Only skip a Dice if a lethal predator is literally camping right on top of it
+					local guarded = safe and #threatHeads > 0 and pointInThreatZone(pk.x, pk.z, myHalf, 4, threatSnakes, threatHeads)
+					if not guarded and d < bestDiceD then
+						bestDice = pk
+						bestDiceD = d
+					end
+				end
+			end
+			if bestDice then
+				currentTarget = bestDice.part
+				currentTargetIsSnake = false
+				currentTargetKind = "dice"
+				local lbl = ("DICE [P1]: %s (d=%d)"):format(bestDice.label, math.floor(bestDiceD))
+				return bestDice.part, Vector3.new(bestDice.x, mpY, bestDice.z), true, false, lbl
+			end
+		end
+
+		-- PRIORITY #2: POWERUPS / ITEMS
+		if targetPowerups and #powerupList > 0 then
+			local bestPow, bestPowScore = nil, -1e18
+			local bestPowD = 1e9
+			for _, pk in ipairs(powerupList) do
+				local banUntil = unreachableTargets[pk.part] or unreachableTargets[pk.root]
+				if not (banUntil and now < banUntil) then
+					local d = math.sqrt((pk.x - mpX) ^ 2 + (pk.z - mpZ) ^ 2)
+					if d <= powerupRadius then
+						local unsafe = safe
+							and #threatHeads > 0
+							and (
+								pointInThreatZone(pk.x, pk.z, myHalf, 10, threatSnakes, threatHeads)
+								or isTargetCornerTrap(pk.x, pk.z, arena, threatHeads)
+								or segmentBlockedByThreat(mpX, mpZ, pk.x, pk.z, myHalf, threatSnakes, threatHeads)
+							)
+						if not unsafe then
+							local low = pk.label:lower()
+							local bonus = (low:find("shield") or low:find("speed") or low:find("boost") or low:find("x%d") or low:find("%d+x")) and 1.35 or 1.0
+							local sc = (bonus * 1000) / (d + 15)
+							if pk.part == currentTarget then
+								sc = sc * 1.5
+							end
+							if sc > bestPowScore then
+								bestPowScore = sc
+								bestPow = pk
+								bestPowD = d
+							end
+						end
+					end
+				end
+			end
+			if bestPow then
+				currentTarget = bestPow.part
+				currentTargetIsSnake = false
+				currentTargetKind = "powerup"
+				local lbl = ("POWERUP [P2]: %s (d=%d)"):format(bestPow.label, math.floor(bestPowD))
+				return bestPow.part, Vector3.new(bestPow.x, mpY, bestPow.z), true, false, lbl
+			end
+		end
+	end
+
 	local cands = {}
 	local exactCount = 0
 	local minSz = 1e9
@@ -2458,23 +3129,47 @@ local function updateCircleAndTargetWatchdog(me, myStableSz, target, isSnake, th
 
 	if target and target.Parent then
 		local dist = flat(target.Position - mp).Magnitude
+		local isPickup = (currentTargetKind == "dice" or currentTargetKind == "powerup")
 		if target ~= lockPart then
 			lockPart = target
 			lockIsSnake = isSnake
+			lockIsPickup = isPickup
 			lockStartT = now
 			lockBestDist = dist
 			lockLastProgressT = now
+			lockTouchStartT = 0
 		else
-			local stallLimit = lockIsSnake and 1.6 or 1.5
-			local totalLimit = lockIsSnake and 4.2 or 3.6
+			-- If we already reached a Dice/Powerup pad and it stays on the floor (e.g. cooldown / "growing in 6"),
+			-- release it after 1.6s of contact so we never circle an already-claimed pad!
+			if lockIsPickup and dist <= (myStableSz * 0.5 + 15) then
+				if lockTouchStartT == 0 then
+					lockTouchStartT = now
+				elseif (now - lockTouchStartT) > 1.6 then
+					unreachableTargets[target] = now + 9
+					currentTarget = nil
+					currentTargetIsSnake = false
+					currentTargetKind = "none"
+					lockPart = nil
+					lockTouchStartT = 0
+					targetCache.t = 0
+					return true
+				end
+			else
+				lockTouchStartT = 0
+			end
+
+			local stallLimit = lockIsPickup and 2.8 or (lockIsSnake and 1.6 or 1.5)
+			local totalLimit = lockIsPickup and 14.0 or (lockIsSnake and 4.2 or 3.6)
 			if dist < lockBestDist - 3.5 then
 				lockBestDist = dist
 				lockLastProgressT = now
 			elseif (now - lockLastProgressT > stallLimit) or (now - lockStartT > totalLimit) then
-				unreachableTargets[target] = now + (lockIsSnake and 5 or 10)
+				unreachableTargets[target] = now + (lockIsPickup and 8 or (lockIsSnake and 5 or 10))
 				currentTarget = nil
 				currentTargetIsSnake = false
+				currentTargetKind = "none"
 				lockPart = nil
+				lockTouchStartT = 0
 				targetCache.t = 0
 				if activeRound then
 					activeRound.stats.stalledDrops = activeRound.stats.stalledDrops + 1
@@ -2484,6 +3179,7 @@ local function updateCircleAndTargetWatchdog(me, myStableSz, target, isSnake, th
 		end
 	else
 		lockPart = nil
+		lockTouchStartT = 0
 	end
 
 	if now - lastTrailT >= 0.18 then
@@ -2529,7 +3225,7 @@ local Window = SN:CreateWindow({
 	Title = "Merge.io",
 	Subtitle = "Custom Build v" .. CONFIG.SCRIPT_VERSION,
 	Theme = Blue,
-	Size = UDim2.fromOffset(500, 490),
+	Size = UDim2.fromOffset(500, 510),
 })
 
 local alive = true
@@ -2689,25 +3385,33 @@ local function stepSteer()
 					end
 				end
 
+				local isPickup = (currentTargetKind == "dice" or currentTargetKind == "powerup")
 				local rawDir = dirTo(mp, steerPoint)
 				if rawDir then
 					local w = genv.MERGE_WORLD
-					if isPointBlocked(w, mp.X + rawDir.X * 16, mp.Z + rawDir.Z * 16, myHalf)
+					local blockedAhead = isPointBlocked(w, mp.X + rawDir.X * 16, mp.Z + rawDir.Z * 16, myHalf)
 						or isPointBlocked(w, mp.X + rawDir.X * 32, mp.Z + rawDir.Z * 32, myHalf)
-					then
+						or (isPickup and isPointBlocked(w, mp.X + rawDir.X * 52, mp.Z + rawDir.Z * 52, myHalf))
+					if blockedAhead then
 						dir = pickBestSafeDir(me, myStableSz, rawDir, threatSnakes, threatHeads)
 					else
 						dir = rawDir
 					end
 				end
 
-				activeMode = isSnake and "HUNT" or "CUBE"
+				if currentTargetKind == "dice" then
+					activeMode = "DICE"
+				elseif currentTargetKind == "powerup" then
+					activeMode = "POWERUP"
+				else
+					activeMode = isSnake and "HUNT" or "CUBE"
+				end
 
 				if godFarm then
-					local baseBoost = wantBoost or alwaysBoostSmart or targetIsBig or isSnake
+					local baseBoost = wantBoost or alwaysBoostSmart or targetIsBig or isSnake or isPickup
 					if baseBoost and smartTurnBrake and not autoBoostOn and not speedOn and dir and currentHeading then
 						local alignDot = currentHeading.X * dir.X + currentHeading.Z * dir.Z
-						local brakeRange = 70 + myStableSz * 2.5
+						local brakeRange = isPickup and (42 + myStableSz * 2.0) or (70 + myStableSz * 2.5)
 						local closeRange = 26 + myStableSz * 1.5
 						if (liveDist < brakeRange and alignDot < 0.84) or (liveDist < closeRange and alignDot < 0.90) then
 							baseBoost = false
@@ -2764,6 +3468,7 @@ end
 
 local steerConn
 local function ensureSteer()
+installPickupWatcher()
 	if steerConn then
 		return
 	end
@@ -2843,6 +3548,34 @@ m3:CreateToggle({
 				setBoostState(false, os.clock())
 			end
 		end
+	end,
+})
+m3:CreateToggle({
+	Name = "Priority #1: Auto-target Dice (x2/x3 Size)",
+	Default = true,
+	Callback = function(on)
+		targetDice = on
+		pickupCache.t = 0
+		targetCache.t = 0
+	end,
+})
+m3:CreateToggle({
+	Name = "Priority #2: Auto-target Powerups (shield/boost/etc.)",
+	Default = true,
+	Callback = function(on)
+		targetPowerups = on
+		pickupCache.t = 0
+		targetCache.t = 0
+	end,
+})
+m3:CreateSlider({
+	Name = "Powerup scan radius (Dice always scans full map)",
+	Min = 150,
+	Max = 1400,
+	Default = 600,
+	Step = 50,
+	Callback = function(n)
+		powerupRadius = n
 	end,
 })
 m3:CreateToggle({
@@ -3074,6 +3807,68 @@ v1:CreateToggle({
 	end,
 })
 
+local pickupHl = {}
+v1:CreateToggle({
+	Name = "Dice & Powerup ESP (gold = Dice, cyan = Powerup)",
+	Callback = function(on, active)
+		if not on then
+			for _, h in pairs(pickupHl) do
+				pcall(function() h:Destroy() end)
+			end
+			pickupHl = {}
+			return
+		end
+		while alive and active() do
+			local me = myCube()
+			if me then
+				local dList, pList = scanWorldPickups(me)
+				local seen = {}
+				for _, pk in ipairs(dList) do
+					local targetObj = pk.root or pk.part
+					if targetObj and targetObj.Parent then
+						seen[targetObj] = true
+						local h = pickupHl[targetObj]
+						if not h then
+							h = Instance.new("Highlight")
+							h.FillTransparency = 0.25
+							h.OutlineColor = Color3.fromRGB(255, 255, 255)
+							h.Parent = targetObj
+							pickupHl[targetObj] = h
+						end
+						h.FillColor = Color3.fromRGB(255, 210, 40)
+					end
+				end
+				for _, pk in ipairs(pList) do
+					local targetObj = pk.root or pk.part
+					if targetObj and targetObj.Parent then
+						seen[targetObj] = true
+						local h = pickupHl[targetObj]
+						if not h then
+							h = Instance.new("Highlight")
+							h.FillTransparency = 0.35
+							h.OutlineColor = Color3.fromRGB(255, 255, 255)
+							h.Parent = targetObj
+							pickupHl[targetObj] = h
+						end
+						h.FillColor = Color3.fromRGB(40, 220, 255)
+					end
+				end
+				for obj, h in pairs(pickupHl) do
+					if not seen[obj] then
+						pcall(function() h:Destroy() end)
+						pickupHl[obj] = nil
+					end
+				end
+			end
+			task.wait(0.35)
+		end
+		for _, h in pairs(pickupHl) do
+			pcall(function() h:Destroy() end)
+		end
+		pickupHl = {}
+	end,
+})
+
 local oldL
 v1:CreateToggle({
 	Name = "Fullbright",
@@ -3196,6 +3991,30 @@ logSec:CreateButton({
 })
 
 logSec:CreateButton({
+	Name = "Copy Detected Pickups & Workspace Tree",
+	Callback = function()
+		local dump = buildWorkspacePickupDebugDump(myCube())
+		local okEnc, jsonStr = pcall(function()
+			return HttpService:JSONEncode(dump)
+		end)
+		local copyFn = setclipboard or toclipboard
+		if okEnc and copyFn then
+			pcall(copyFn, jsonStr)
+			N(
+				"Pickup Scan",
+				("Copied: %d dice, %d powerups (%d chars)"):format(
+					#dump.detectedDiceNow,
+					#dump.detectedPowerupsNow,
+					#jsonStr
+				)
+			)
+		else
+			N("Pickup Scan", ("Found %d dice, %d powerups"):format(#dump.detectedDiceNow, #dump.detectedPowerupsNow))
+		end
+	end,
+})
+
+logSec:CreateButton({
 	Name = "Clear rounds.json log",
 	Callback = function()
 		local emptyStore = {
@@ -3307,6 +4126,10 @@ genv.MERGE_CLEANUP = function()
 		steerConn:Disconnect()
 		steerConn = nil
 	end
+	if pickupAddedConn then
+		pickupAddedConn:Disconnect()
+		pickupAddedConn = nil
+	end
 	if idle then
 		idle:Disconnect()
 		idle = nil
@@ -3319,6 +4142,12 @@ genv.MERGE_CLEANUP = function()
 		end)
 	end
 	hl = {}
+	for _, h in pairs(pickupHl) do
+		pcall(function()
+			h:Destroy()
+		end)
+	end
+	pickupHl = {}
 	if oldL then
 		Lighting.Brightness, Lighting.ClockTime, Lighting.FogEnd, Lighting.GlobalShadows, Lighting.Ambient =
 			oldL.b, oldL.c, oldL.f, oldL.g, oldL.a
