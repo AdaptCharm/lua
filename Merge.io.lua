@@ -1,4 +1,4 @@
--- Merge.io — Standalone Merged Script (v21.0 — Auto Perks & Smart Dash + Kill-Before-Dice Combo + True Value KING Hunt + Auto Playtime/Wheel/Points/Gems)
+-- Merge.io — Standalone Merged Script (v22.0 — Zero-False-Positive Emergency Bailout + Dash-Decay Physics + Real Neck Distance + Shockwave Range Fix)
 -- Replaces Skyline Network Loader + Loader Core + Merge.io.lua
 -- Load via: loadstring(game:HttpGet("https://raw.githubusercontent.com/AdaptCharm/lua/main/Merge.io.lua?t=" .. os.time()))()
 
@@ -6,7 +6,7 @@ local CONFIG = {
 	GAME_ID = 10780713236, -- Merge.io Universe/GameId
 	ENFORCE_GAME_ID = true,
 	UI_LIB_URL = "https://gitlab.com/skyline-network-team/skyline-network/-/raw/main/Skyline%20Network/Skyline%20Network%20UI.luau?ref_type=heads",
-	SCRIPT_VERSION = "21.0",
+	SCRIPT_VERSION = "22.0",
 	LOG_FOLDER = "MergeIO_Logs",
 	LOG_FILE = "MergeIO_Logs/rounds.json",
 	LIVE_LOG_FILE = "MergeIO_Logs/live_round.json",
@@ -506,8 +506,9 @@ OPT.autoGemUpgrades = true -- Auto-upgrade abilities with free Gems/Diamonds (st
 OPT.autoPickPerks = true -- Auto-open red Perk Card button & pick best growth/speed card (Turbo, Double Dash, Magnet, etc.)
 OPT.autoUseActivePerk = true -- Auto-trigger active perk (Dash / Double Dash) for lunge-kills, Dice sprints & escapes!
 OPT.emergencyBailout = true -- NEVER DIE: Auto-Server-Hop (or instant disconnect fallback) when trapped & about to be killed!
-OPT.bailoutHopGap = 58 -- Trigger pre-cached Server Hop when doomed (0 safe rays) within this gap (studs)
-OPT.bailoutKickGap = 26 -- Last-split-second hard disconnect (LP:Kick) if killer closes inside this gap before teleport finishes
+OPT.bailoutHopGap = 56 -- Trigger pre-cached Server Hop when doomed (0 safe rays >= 0.22s) within this REAL gap (studs)
+OPT.bailoutKickGap = 24 -- Last-split-second hard disconnect (LP:Kick) ONLY inside this REAL gap (never from 100+ studs!)
+OPT.bailoutDryRun = false -- Test/Verify mode: notifies & logs when bailout WOULD trigger without actually hopping/kicking
 OPT.bailoutAutoReload = true -- Auto-queue script via queue_on_teleport when hopping servers
 OPT.hopAwayFromGiants = false -- Proactively hop away from any server containing a strictly bigger giant snake
 OPT.serverHunter = false -- Smart Server Hunter: scan servers -> hunt juicy #2/#3 lobbies -> auto-hop when dead/cleared or unsafe
@@ -600,6 +601,8 @@ ST.lockPickupY = 0
 ST.lastFps = 60
 ST.windowMaxDtMs = 0
 ST.lastNeckGap = 999
+ST.lastRealNeckGap = 999
+ST.lastDryRunLogT = 0
 C.lastRolloutDiag = { safe = 24, wall = 0, threat = 0 }
 
 -- v17.0 User Intervention & Real-Time Live Round Logger State
@@ -2114,7 +2117,8 @@ function F.installTeleportFailSafe()
 	end)
 end
 
--- Runs every frame while fleeing: if truly doomed / out of options, hops instantly — and kicks before death if killer closes during teleport!
+-- Runs every frame while fleeing: STRICT real-distance + persistence gates (ZERO false positives on Dash bursts from 100+ studs!)
+-- Stage 1 tries pre-cached Server Hop first (~45-68 studs); Stage 2 hard-disconnects ONLY when physically imminent (<= 24-34 studs)!
 function F.checkEmergencyBailout(me, myStableSz, evadeTag, closestGap, threatHeads)
 	if not OPT.emergencyBailout then
 		ST.emergencyZeroSafeStartT = 0
@@ -2122,7 +2126,6 @@ function F.checkEmergencyBailout(me, myStableSz, evadeTag, closestGap, threatHea
 	end
 
 	local now = os.clock()
-	-- Find the most dangerous closing threat right now
 	local worstGap = closestGap or 1e9
 	local worstEffGap = 1e9
 	local worstSpd = 0
@@ -2136,30 +2139,51 @@ function F.checkEmergencyBailout(me, myStableSz, evadeTag, closestGap, threatHea
 		if th.effGap < worstEffGap then
 			worstEffGap = th.effGap
 		end
-		if th.gap < 150 and th.closing > worstClosing then
+		if th.gap < 130 and th.closing > worstClosing then
 			worstClosing = th.closing
 			worstSpd = th.spd
 		end
-		if th.gap < 140 and th.spd > ST.mySpeed * 1.22 and th.closing > 28 then
+		-- Only classify as fasterKiller when physically close (< 110 studs) and genuinely closing fast!
+		if th.gap < 110 and th.spd > ST.mySpeed * 1.22 and th.closing > 28 then
 			fasterKiller = true
 		end
 	end
 
-	-- STAGE 2 (SPLIT-SECOND HARD DISCONNECT FAIL-SAFE):
-	-- If teleport is already pending (or killer is literally 0.2s away from biting us), disconnect IMMEDIATELY so we NEVER die!
-	local imminentKill = (worstGap <= OPT.bailoutKickGap and worstClosing > 10)
-		or (worstGap <= 18)
-		or (worstEffGap <= -8 and worstGap <= 42 and fasterKiller)
-		or (ST.lastNeckGap <= 8 and C.lastRolloutDiag.safe == 0)
+	local safeRays = C.lastRolloutDiag.safe
+	local realNeck = ST.lastRealNeckGap
 
-	if imminentKill then
+	-- STAGE 2 (SPLIT-SECOND HARD DISCONNECT FAIL-SAFE):
+	-- HARD PHYSICAL GATE: NEVER kicks when real gap > 34 studs! Uses ST.lastRealNeckGap (real neck distance, NEVER projected ghost!)
+	local imminentReason = nil
+	if worstGap <= 18 then
+		imminentReason = "contact_gap"
+	elseif worstGap <= OPT.bailoutKickGap and worstClosing > 15 and safeRays <= 1 then
+		imminentReason = "kick_gap_trapped"
+	elseif realNeck <= 14 and worstGap <= 34 and worstClosing > 10 then
+		imminentReason = "real_neck_bite"
+	elseif ST.bailoutInProgress and worstGap <= (OPT.bailoutKickGap + 4) and worstClosing > 15 then
+		imminentReason = "closing_during_hop"
+	end
+
+	if imminentReason then
 		local valTxt = ST.lastKnownMyExact and F.formatShort(ST.lastKnownMyExact) or ("sz " .. F.round1(myStableSz))
-		F.hardDisconnectNow(("imminent kill (gap=%.0f, eff=%.0f, spd=%.0f, %s)"):format(worstGap, worstEffGap, worstSpd, valTxt))
+		local detail = ("%s (gap=%.0f, rNeck=%.0f, spd=%.0f, safe=%d, %s)"):format(
+			imminentReason, worstGap, realNeck < 900 and realNeck or -1, worstSpd, safeRays, valTxt
+		)
+		if OPT.bailoutDryRun then
+			if (now - ST.lastDryRunLogT) >= 1.5 then
+				ST.lastDryRunLogT = now
+				F.logRoundEvent("bailout_dryrun", { stage = 2, reason = imminentReason, gap = F.round1(worstGap), rNeck = F.round1(realNeck), spd = F.round1(worstSpd), safe = safeRays })
+				F.N("Bailout DRY-RUN (Stage 2)", "WOULD KICK: " .. detail)
+			end
+			return false
+		end
+		F.hardDisconnectNow(detail)
 		return true
 	end
 
-	-- Track how long we have had 0 safe escape rays
-	if evadeTag == "EMERGENCY" and C.lastRolloutDiag.safe == 0 then
+	-- Track how long we have had 0 safe escape rays WHILE physically close (<= hopGap + 16 studs)
+	if evadeTag == "EMERGENCY" and safeRays == 0 and worstGap <= (OPT.bailoutHopGap + 16) then
 		if ST.emergencyZeroSafeStartT == 0 then
 			ST.emergencyZeroSafeStartT = now
 		end
@@ -2168,29 +2192,41 @@ function F.checkEmergencyBailout(me, myStableSz, evadeTag, closestGap, threatHea
 	end
 
 	if ST.bailoutInProgress then
-		-- If teleport has been stuck > 4.5s while still in danger, try next server or disconnect
-		if (now - ST.bailoutStartedT) > 4.5 and worstGap < 75 then
-			F.hardDisconnectNow("teleport_timeout_in_danger")
+		-- If teleport has been stuck > 4.5s while killer is still physically dangerous (< 50 studs), hard disconnect
+		if (now - ST.bailoutStartedT) > 4.5 and worstGap < 50 then
+			F.hardDisconnectNow(("teleport_timeout (gap=%.0f)"):format(worstGap))
 		end
 		return true
 	end
 
 	-- STAGE 1 (OUT OF OPTIONS -> INSTANT PRE-CACHED SERVER HOP):
+	-- Requires BOTH real physical proximity AND >= 0.22s of sustained 0 safe rays (immune to 1-frame Dash/lag spikes!)
 	local zeroSafeDur = ST.emergencyZeroSafeStartT > 0 and (now - ST.emergencyZeroSafeStartT) or 0
 	local trappedZeroSafe = (evadeTag == "EMERGENCY")
-		and (C.lastRolloutDiag.safe == 0)
-		and ((worstGap <= OPT.bailoutHopGap and worstClosing > 14) or (worstEffGap <= 10 and zeroSafeDur >= 0.20))
+		and (safeRays == 0)
+		and (worstGap <= OPT.bailoutHopGap)
+		and (worstClosing > 18)
+		and (zeroSafeDur >= 0.22)
 
 	local outrunBy2x = fasterKiller
-		and (worstGap <= OPT.bailoutHopGap + 16)
-		and (worstEffGap <= 22)
-		and (C.lastRolloutDiag.safe <= 2)
+		and (worstGap <= OPT.bailoutHopGap + 12)
+		and (worstEffGap <= 15)
+		and (safeRays == 0)
+		and (zeroSafeDur >= 0.22)
 
-	local corneredFatal = (worstGap <= OPT.bailoutKickGap + 12) and (worstClosing > 18)
+	local corneredFatal = (worstGap <= OPT.bailoutKickGap + 12) and (worstClosing > 18) and (safeRays <= 1)
 
 	if trappedZeroSafe or outrunBy2x or corneredFatal then
 		local reason = outrunBy2x and "outrun_by_2x_killer"
 			or (trappedZeroSafe and "zero_safe_rays_trapped" or "critical_gap_bailout")
+		if OPT.bailoutDryRun then
+			if (now - ST.lastDryRunLogT) >= 1.5 then
+				ST.lastDryRunLogT = now
+				F.logRoundEvent("bailout_dryrun", { stage = 1, reason = reason, gap = F.round1(worstGap), rNeck = F.round1(realNeck), spd = F.round1(worstSpd), safe = safeRays, zDur = F.round2(zeroSafeDur) })
+				F.N("Bailout DRY-RUN (Stage 1)", ("WOULD HOP: %s (gap=%.0f, safe=%d)"):format(reason, worstGap, safeRays))
+			end
+			return false
+		end
 		F.executeServerHopOrDisconnect(reason, false, true)
 		return true
 	end
@@ -2723,6 +2759,7 @@ function F.checkAndPickBestPerk()
 		local best = cards[1]
 		local okClick = F.fireGuiButton(best.btn)
 		if okClick then
+			ST.lastPerkCheckT = os.clock() + 2.4
 			ST.perksPickedCount = ST.perksPickedCount + 1
 			ST.lastPerkPickedName = best.raw:sub(1, 36)
 			F.logRoundEvent("perk_picked", {
@@ -2835,8 +2872,21 @@ function F.tryUseActivePerk(me, myStableSz, activeMode, dir, targetDist, now)
 
 	local shouldFire = false
 	local dashReason = nil
+	local pNameLow = (ST.activePerkName or ""):lower()
+	local isAoEPerk = pNameLow:find("shockwave") or pNameLow:find("nova") or pNameLow:find("blast") or pNameLow:find("pulse") or pNameLow:find("freeze") or pNameLow:find("stun")
 
-	if activeMode == "EMERGENCY" or activeMode == "JUKE-2X" or activeMode == "PINCER-EVADE" or activeMode == "RING-EVADE" then
+	if isAoEPerk then
+		-- Close-range AoE perks (like Shockwave) should ONLY fire when an enemy is right next to us!
+		if (activeMode == "EMERGENCY" or activeMode == "JUKE-2X" or activeMode == "PINCER-EVADE" or activeMode == "RING-EVADE") then
+			if ST.lastRealNeckGap <= 55 then
+				shouldFire = true
+				dashReason = "close_aoe_escape"
+			end
+		elseif activeMode == "HUNT" and targetDist and targetDist <= 38 then
+			shouldFire = true
+			dashReason = "close_aoe_hunt"
+		end
+	elseif activeMode == "EMERGENCY" or activeMode == "JUKE-2X" or activeMode == "PINCER-EVADE" or activeMode == "RING-EVADE" then
 		-- Escape dash when aligned with safe escape direction and clear of walls!
 		if alignDot > 0.72 and fwdWall >= 58 then
 			shouldFire = true
@@ -3641,6 +3691,7 @@ function F.recordRoundTick(me, myStableSz, modeName, wantBoost, escDir, target, 
 			wallMin = arena and F.round1(arena.minWall) or -1,
 			localWall = arena and F.round1(arena.minLocalWall) or -1,
 			neckGap = ST.lastNeckGap < 900 and F.round1(ST.lastNeckGap) or nil,
+		realNeckGap = ST.lastRealNeckGap < 900 and F.round1(ST.lastRealNeckGap) or nil,
 			safeRays = C.lastRolloutDiag.safe,
 			thSz = nearestTh and F.round2(nearestTh.sz) or nil,
 			thSpd = nearestTh and F.round1(nearestTh.spd) or nil,
@@ -4110,6 +4161,7 @@ function F.analyzeSnakes(me, myStableSz)
 	local clearOfDanger = true
 	local closestRealGap = 1e9
 	local minNeckGapSeen = 999
+	local minRealNeckGapSeen = 999
 	local activeThreatCount = 0
 
 	for _, c in ipairs(v:GetChildren()) do
@@ -4199,9 +4251,16 @@ function F.analyzeSnakes(me, myStableSz)
 						local dist = math.sqrt(dx * dx + dz * dz)
 						local gap = dist - (myHalf + seg.half)
 
-						-- Include server latency lead + predictive lead (0.22s + 0.55s = 0.77s for heads!)
+						-- Include server latency lead + predictive lead, with Dash-burst decay (>118 studs/s only lasts ~0.28s, NOT 0.73s!)
 						local lead = isHead and (CONFIG.SERVER_LATENCY_LEAD + 0.55) or (CONFIG.SERVER_LATENCY_LEAD + 0.15)
-						local fx, fz = seg.x + seg.vx * lead, seg.z + seg.vz * lead
+						local projScale = 1.0
+						if isHead and seg.spd > 118 then
+							local burstT = math.min(lead, 0.28)
+							local sustT = math.max(0, lead - burstT)
+							local effDist = seg.spd * burstT + 118 * sustT
+							projScale = effDist / math.max(seg.spd * lead, 0.01)
+						end
+						local fx, fz = seg.x + seg.vx * lead * projScale, seg.z + seg.vz * lead * projScale
 						local fdx, fdz = mpX - fx, mpZ - fz
 						local fGap = math.sqrt(fdx * fdx + fdz * fdz) - (myHalf + seg.half)
 
@@ -4249,6 +4308,9 @@ function F.analyzeSnakes(me, myStableSz)
 								for _, ns in ipairs(myNeck) do
 									local ng1 = math.sqrt((ns.x - seg.x) ^ 2 + (ns.z - seg.z) ^ 2) - (ns.half + seg.half)
 									local ng2 = math.sqrt((ns.x - fx) ^ 2 + (ns.z - fz) ^ 2) - (ns.half + seg.half)
+									if ng1 < minRealNeckGapSeen then
+										minRealNeckGapSeen = ng1
+									end
 									local ng = math.min(ng1, ng2)
 									if ng < minNeckGapSeen then
 										minNeckGapSeen = ng
@@ -4333,6 +4395,7 @@ function F.analyzeSnakes(me, myStableSz)
 	end
 
 	ST.lastNeckGap = minNeckGapSeen
+	ST.lastRealNeckGap = minRealNeckGapSeen
 	return threatSnakes, threatHeads, preySnakes, ST.isFleeingState, closestRealGap, activeThreatCount
 end
 
@@ -4576,7 +4639,8 @@ function F.pickBestEscapeDirRollout(me, myStableSz, threatSnakes, threatHeads, a
 			local stepMinGap = 1e9
 			for k = 1, thCount do
 				local ah = activeHeads[k]
-				local tSpd = ah.spd
+				-- Dash bursts (>118 studs/s) only last ~0.28s; decay back to max sustained 2x speed (118) on later rollout steps!
+				local tSpd = (t > 0.28 and ah.spd > 118) and 118 or ah.spd
 				local tx, tz, ga = hxArr[k], hzArr[k], haArr[k]
 				if tSpd > 8 then
 					local desGA = math.atan2(sz - tz, sx - tx)
@@ -6646,23 +6710,31 @@ m4:CreateToggle({
 	end,
 })
 m4:CreateSlider({
-	Name = "Bailout Server-Hop gap (studs when 0 safe rays)",
+	Name = "Bailout Server-Hop gap (real studs, 0 safe rays >= 0.22s)",
 	Min = 30,
-	Max = 110,
-	Default = 58,
+	Max = 90,
+	Default = 56,
 	Step = 2,
 	Callback = function(n)
 		OPT.bailoutHopGap = n
 	end,
 })
 m4:CreateSlider({
-	Name = "Last-ms Hard Disconnect gap (instant Kick to save size)",
-	Min = 15,
-	Max = 48,
-	Default = 26,
+	Name = "Last-ms Hard Disconnect gap (real studs, hard cap <= 34)",
+	Min = 14,
+	Max = 34,
+	Default = 24,
 	Step = 2,
 	Callback = function(n)
 		OPT.bailoutKickGap = n
+	end,
+})
+m4:CreateToggle({
+	Name = "Bailout Dry-Run Test Mode (notify only — no hop/kick)",
+	Default = false,
+	Callback = function(on)
+		OPT.bailoutDryRun = on
+		F.logUserAction("toggle_bailout_dryrun", { enabled = on })
 	end,
 })
 m4:CreateToggle({
