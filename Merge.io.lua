@@ -1,4 +1,4 @@
--- Merge.io — Standalone Merged Script (v16.0 — Luau <200-Local Fix + Pickup Watcher Fix + Center-Pass Verification + Full Telemetry)
+-- Merge.io — Standalone Merged Script (v17.0 — Fixed Dice UI & Bullseye Pickup + Smart Late-Game Priority + Real-Time [USER]/[BOT] Live Telemetry)
 -- Replaces Skyline Network Loader + Loader Core + Merge.io.lua
 -- Load via: loadstring(game:HttpGet("https://raw.githubusercontent.com/AdaptCharm/lua/main/Merge.io.lua?t=" .. os.time()))()
 
@@ -6,9 +6,11 @@ local CONFIG = {
 	GAME_ID = 10780713236, -- Merge.io Universe/GameId
 	ENFORCE_GAME_ID = true,
 	UI_LIB_URL = "https://gitlab.com/skyline-network-team/skyline-network/-/raw/main/Skyline%20Network/Skyline%20Network%20UI.luau?ref_type=heads",
-	SCRIPT_VERSION = "16.0",
+	SCRIPT_VERSION = "17.0",
 	LOG_FOLDER = "MergeIO_Logs",
 	LOG_FILE = "MergeIO_Logs/rounds.json",
+	LIVE_LOG_FILE = "MergeIO_Logs/live_round.json",
+	LIVE_FLUSH_SEC = 0.75,
 	MAX_STORED_ROUNDS = 40,
 	REPLAY_BUFFER_LEN = 60, -- 60 samples @ 0.25s = last 15 seconds before death
 	MAX_ROUND_EVENTS = 120, -- Full-round anomaly, pickup outcome, near-miss & Lua error log
@@ -36,6 +38,7 @@ local Lighting = game:GetService("Lighting")
 local HttpService = game:GetService("HttpService")
 local TeleportService = game:GetService("TeleportService")
 local VirtualUser = game:GetService("VirtualUser")
+local UIS = game:GetService("UserInputService")
 local Rep = game:GetService("ReplicatedStorage")
 local LP = Players.LocalPlayer
 local Cam = workspace.CurrentCamera
@@ -151,6 +154,18 @@ local SUFFIX = {
 	dc = 1e33,
 	ud = 1e36,
 	dd = 1e39,
+	td = 1e42,
+	qad = 1e45,
+	qtd = 1e45,
+	qid = 1e48,
+	sxd = 1e51,
+	spd = 1e54,
+	ocd = 1e57,
+	nod = 1e60,
+	vg = 1e63,
+	uvg = 1e66,
+	dvg = 1e69,
+	tvg = 1e72,
 }
 C.valCache = setmetatable({}, { __mode = "k" })
 
@@ -181,7 +196,29 @@ function F.formatShort(n)
 	if not n or n ~= n then
 		return "?"
 	end
-	if n >= 1e39 then
+	if n >= 1e72 then
+		return ("%.1fTvg"):format(n / 1e72)
+	elseif n >= 1e69 then
+		return ("%.1fDvg"):format(n / 1e69)
+	elseif n >= 1e66 then
+		return ("%.1fUvg"):format(n / 1e66)
+	elseif n >= 1e63 then
+		return ("%.1fVg"):format(n / 1e63)
+	elseif n >= 1e60 then
+		return ("%.1fNod"):format(n / 1e60)
+	elseif n >= 1e57 then
+		return ("%.1fOcd"):format(n / 1e57)
+	elseif n >= 1e54 then
+		return ("%.1fSpd"):format(n / 1e54)
+	elseif n >= 1e51 then
+		return ("%.1fSxd"):format(n / 1e51)
+	elseif n >= 1e48 then
+		return ("%.1fQid"):format(n / 1e48)
+	elseif n >= 1e45 then
+		return ("%.1fQad"):format(n / 1e45)
+	elseif n >= 1e42 then
+		return ("%.1fTd"):format(n / 1e42)
+	elseif n >= 1e39 then
 		return ("%.1fDd"):format(n / 1e39)
 	elseif n >= 1e36 then
 		return ("%.1fUd"):format(n / 1e36)
@@ -377,6 +414,8 @@ OPT.targetDice = true -- PRIORITY #1: Immediately target free white Dice (DiceNo
 OPT.targetGifts = true -- PRIORITY #2: Target small free gifts sorted rarest -> least rarest (red/epic > blue/rare > common)
 OPT.targetPowerups = true -- PRIORITY #3: Target PowerOrbs (shield, speed, boost, magnet) below Dice & Gifts
 OPT.smartLeaderboardStrategy = true -- Auto-switch: KING #1 (hunt #2/#3/#4 rivals) <-> CLIMBER #2+ (evade + rapid growth)
+OPT.smartSkipWeakCubes = true -- Automatically skip worthless low-tier floor cubes once huge / #1 (patrol center for Dice & Rare Gifts!)
+OPT.liveTelemetry = true -- Stream real-time current-round telemetry to MergeIO_Logs/live_round.json with [USER]/[BOT] prefixes
 OPT.giftRadius = 1600 -- Full-map scan for rare small gifts
 OPT.powerupRadius = 450 -- Detour distance for non-gift PowerOrbs
 OPT.huntSnakes = true -- Hunt & cut edible bots and real players
@@ -441,6 +480,24 @@ ST.lastFps = 60
 ST.windowMaxDtMs = 0
 ST.lastNeckGap = 999
 C.lastRolloutDiag = { safe = 24, wall = 0, threat = 0 }
+
+-- v17.0 User Intervention & Real-Time Live Round Logger State
+ST.userControlling = false
+ST.userReason = nil
+ST.userOverrideStartT = 0
+ST.lastUserInputT = 0
+ST.lastUserInputKind = nil
+ST.wasBotPaused = true
+ST.diceUiWasActiveOnLock = false
+ST.inputBeganConn = nil
+ST.inputChangedConn = nil
+ST.appendSupported = (type(appendfile) == "function")
+ST.liveLinesWritten = 0
+ST.liveLastFlushT = 0
+ST.liveLastTickLogT = 0
+ST.liveFileReady = false
+C.livePendingLines = {}
+C.liveAllLines = {}
 C.trailBuf = {}
 ST.lastTrailT = 0
 ST.antiCircleUntil = 0
@@ -978,10 +1035,29 @@ function F.isInPlayableArena(pos, mpY)
 	return true, nil
 end
 
--- Detects if the Dice roll/growing popup is currently active on screen (so we NEVER orbit a claimed Dice!)
+-- Checks EVERY ancestor GuiObject.Visible & ScreenGui.Enabled so hidden popup templates NEVER false-trigger!
+function F.isGuiTrulyVisible(inst)
+	local cur = inst
+	while cur and cur ~= LP do
+		if cur:IsA("GuiObject") then
+			if not cur.Visible then
+				return false
+			end
+		elseif cur:IsA("LayerCollector") then
+			if not cur.Enabled then
+				return false
+			end
+			return true
+		end
+		cur = cur.Parent
+	end
+	return true
+end
+
+-- Detects if the Dice roll/growing popup is ACTUALLY visible on screen right now
 function F.isDiceRollingUiActive()
 	local now = os.clock()
-	if (now - C.diceUiCache.t) < 0.20 then
+	if (now - C.diceUiCache.t) < 0.15 then
 		return C.diceUiCache.active
 	end
 	C.diceUiCache.t = now
@@ -993,8 +1069,10 @@ function F.isDiceRollingUiActive()
 				if type(txt) == "string" and txt ~= "" then
 					local low = txt:lower()
 					if low:find("dice %- growing") or low:find("rolling%.%.%.") or low == "re-roll" then
-						active = true
-						break
+						if F.isGuiTrulyVisible(desc) and desc.AbsoluteSize.X > 2 and desc.AbsoluteSize.Y > 2 then
+							active = true
+							break
+						end
 					end
 				end
 			end
@@ -1172,6 +1250,7 @@ function F.classifyPowerOrb(obj, mpY)
 end
 
 function F.installPickupWatcher()
+F.installUserInputWatcher()
 	if ST.pickupAddedConn then
 		return
 	end
@@ -1743,6 +1822,14 @@ function F.logRoundEvent(evType, data)
 		end
 	end
 	evs[#evs + 1] = entry
+	if evType ~= "user_action" then
+		local liveEv = { kind = "event" }
+		for k, v in pairs(entry) do
+			liveEv[k] = v
+		end
+		local urgent = (evType == "pickup_missed" or evType == "pickup_collected" or evType == "lua_error" or evType == "near_miss" or evType == "rank_change")
+		F.appendLiveLine(liveEv, false, nil, urgent)
+	end
 end
 
 function F.logLuaError(where, err)
@@ -1768,6 +1855,209 @@ function F.logLuaError(where, err)
 		ST.activeRound.errors[#ST.activeRound.errors + 1] = rec
 		F.logRoundEvent("lua_error", { where = rec.where, msg = msg })
 	end
+end
+
+
+-- =========================================================
+-- REAL-TIME LIVE ROUND TELEMETRY (MergeIO_Logs/live_round.json)
+-- Streams every tick & event live while alive with [USER] vs [BOT] prefix!
+-- =========================================================
+function F.isUserInterveningNow(now)
+	now = now or os.clock()
+	local botActive = OPT.godFarm or OPT.playOn or OPT.godOn or OPT.auraOn
+	if not botActive then
+		return true, "manual_control"
+	end
+	if ST.lastUserInputT > 0 and (now - ST.lastUserInputT) <= 1.25 then
+		return true, ST.lastUserInputKind or "direct_input"
+	end
+	return false, nil
+end
+
+function F.flushLiveTelemetry(force)
+	if not OPT.liveTelemetry or not ST.fsSupported then
+		return
+	end
+	if #C.livePendingLines == 0 then
+		return
+	end
+	local now = os.clock()
+	if not force and (now - ST.liveLastFlushT) < CONFIG.LIVE_FLUSH_SEC then
+		return
+	end
+	ST.liveLastFlushT = now
+
+	local chunk = table.concat(C.livePendingLines, "\n") .. "\n"
+	C.livePendingLines = {}
+
+	local okW = pcall(function()
+		if type(isfolder) == "function" and type(makefolder) == "function" then
+			if not isfolder(CONFIG.LOG_FOLDER) then
+				makefolder(CONFIG.LOG_FOLDER)
+			end
+		end
+		if ST.appendSupported and ST.liveFileReady then
+			appendfile(CONFIG.LIVE_LOG_FILE, chunk)
+		else
+			writefile(CONFIG.LIVE_LOG_FILE, table.concat(C.liveAllLines, "\n") .. "\n")
+			ST.liveFileReady = true
+		end
+	end)
+	if okW then
+		ST.liveFileReady = true
+	end
+end
+
+function F.appendLiveLine(recordTbl, forceUser, userReasonOverride, flushNow)
+	if not OPT.liveTelemetry then
+		return
+	end
+	local now = os.clock()
+	local isUser, autoReason = F.isUserInterveningNow(now)
+	if forceUser then
+		isUser = true
+		autoReason = userReasonOverride or autoReason or "user_action"
+	end
+	local prefix = isUser and "[USER] " or "[BOT] "
+	recordTbl.actor = isUser and "USER" or "BOT"
+	if isUser and autoReason then
+		recordTbl.userReason = autoReason
+	end
+	if ST.activeRound and not recordTbl.t then
+		recordTbl.t = F.round2(now - ST.activeRound.startedClock)
+	end
+
+	local okEnc, encoded = pcall(function()
+		return HttpService:JSONEncode(recordTbl)
+	end)
+	if not okEnc or type(encoded) ~= "string" then
+		return
+	end
+
+	local line = prefix .. encoded
+	C.livePendingLines[#C.livePendingLines + 1] = line
+	C.liveAllLines[#C.liveAllLines + 1] = line
+	-- Cap in-memory mirror at 2500 lines (file on disk via appendfile keeps full round!)
+	if #C.liveAllLines > 2500 then
+		table.remove(C.liveAllLines, 1)
+	end
+	ST.liveLinesWritten = ST.liveLinesWritten + 1
+
+	if flushNow or #C.livePendingLines >= 10 then
+		F.flushLiveTelemetry(true)
+	else
+		F.flushLiveTelemetry(false)
+	end
+end
+
+function F.resetLiveTelemetryFile(me)
+	C.livePendingLines = {}
+	C.liveAllLines = {}
+	ST.liveLinesWritten = 0
+	ST.liveLastFlushT = os.clock()
+	ST.liveLastTickLogT = 0
+	ST.liveFileReady = false
+
+	if not OPT.liveTelemetry then
+		return
+	end
+	local now = os.clock()
+	local ex = me and F.readExactCubeValue(me, true) or nil
+	local hdr = {
+		kind = "round_start",
+		scriptVersion = CONFIG.SCRIPT_VERSION,
+		startedAt = os.date("!%Y-%m-%dT%H:%M:%SZ"),
+		level = F.getCurrentLevelNum(),
+		startSizeX = me and F.round2(F.getStableSizeX(me, now)) or 0,
+		startVal = ex and F.formatShort(ex) or nil,
+		pos = me and { x = F.round1(me.Position.X), z = F.round1(me.Position.Z) } or nil,
+		stateSnapshot = F.snapshotMergeState(),
+		t = 0,
+	}
+	local isUser, reason = F.isUserInterveningNow(now)
+	hdr.actor = isUser and "USER" or "BOT"
+	if isUser and reason then
+		hdr.userReason = reason
+	end
+	local okEnc, encoded = pcall(function()
+		return HttpService:JSONEncode(hdr)
+	end)
+	if not okEnc then
+		return
+	end
+	local line = (isUser and "[USER] " or "[BOT] ") .. encoded
+	C.liveAllLines[1] = line
+	ST.liveLinesWritten = 1
+
+	if ST.fsSupported then
+		pcall(function()
+			if type(isfolder) == "function" and type(makefolder) == "function" then
+				if not isfolder(CONFIG.LOG_FOLDER) then
+					makefolder(CONFIG.LOG_FOLDER)
+				end
+			end
+			writefile(CONFIG.LIVE_LOG_FILE, line .. "\n")
+			ST.liveFileReady = true
+		end)
+	end
+end
+
+function F.logUserAction(actionName, extra)
+	local payload = {
+		kind = "event",
+		type = "user_action",
+		action = tostring(actionName),
+	}
+	if type(extra) == "table" then
+		for k, v in pairs(extra) do
+			payload[k] = v
+		end
+	end
+	F.logRoundEvent("user_action", payload)
+	F.appendLiveLine(payload, true, tostring(actionName), true)
+end
+
+local STEER_KEYS = {
+	[Enum.KeyCode.W] = true, [Enum.KeyCode.A] = true, [Enum.KeyCode.S] = true, [Enum.KeyCode.D] = true,
+	[Enum.KeyCode.Up] = true, [Enum.KeyCode.Down] = true, [Enum.KeyCode.Left] = true, [Enum.KeyCode.Right] = true,
+	[Enum.KeyCode.Space] = true, [Enum.KeyCode.LeftShift] = true,
+}
+
+function F.installUserInputWatcher()
+	if ST.inputBeganConn then
+		return
+	end
+	ST.inputBeganConn = UIS.InputBegan:Connect(function(input, gameProcessed)
+		if not ST.alive then
+			return
+		end
+		local it = input.UserInputType
+		if it == Enum.UserInputType.Touch then
+			if not gameProcessed then
+				ST.lastUserInputT = os.clock()
+				ST.lastUserInputKind = "touch_steer"
+			end
+		elseif it == Enum.UserInputType.MouseButton1 or it == Enum.UserInputType.MouseButton2 then
+			if not gameProcessed then
+				ST.lastUserInputT = os.clock()
+				ST.lastUserInputKind = "mouse_input"
+			end
+		elseif it == Enum.UserInputType.Keyboard and STEER_KEYS[input.KeyCode] then
+			if not gameProcessed then
+				ST.lastUserInputT = os.clock()
+				ST.lastUserInputKind = "key_" .. input.KeyCode.Name
+			end
+		end
+	end)
+	ST.inputChangedConn = UIS.InputChanged:Connect(function(input, gameProcessed)
+		if not ST.alive or gameProcessed then
+			return
+		end
+		if input.UserInputType == Enum.UserInputType.Touch then
+			ST.lastUserInputT = os.clock()
+			ST.lastUserInputKind = "touch_drag"
+		end
+	end)
 end
 
 function F.beginNewRound(me)
@@ -1854,6 +2144,7 @@ function F.beginNewRound(me)
 		stateRef = genv.MERGE_STATE,
 		latestStateSnapshot = nil,
 	}
+	F.resetLiveTelemetryFile(me)
 end
 
 function F.recordPickupOutcome(collected, kind, label, minDist, distNow, itemY, myY, mySz, travelSec, reason)
@@ -2227,6 +2518,69 @@ function F.recordRoundTick(me, myStableSz, modeName, wantBoost, escDir, target, 
 	if #rep > CONFIG.REPLAY_BUFFER_LEN then
 		table.remove(rep, 1)
 	end
+
+	-- Real-time live_round.json streaming:
+	-- 4 Hz (0.25s) during [USER] control, close Dice/Gift approach, or Evade; 2 Hz (0.50s) during calm cruise/farm!
+	if OPT.liveTelemetry then
+		local isUsrNow = F.isUserInterveningNow(now)
+		local highRes = isUsrNow
+			or (ST.currentTargetKind == "dice")
+			or (ST.currentTargetKind == "gift" and targetDist and targetDist < 120)
+			or (modeName == "EMERGENCY" or modeName == "JUKE-2X" or modeName == "PINCER-EVADE" or modeName == "RING-EVADE")
+		local minInterval = highRes and 0.24 or 0.50
+		if (now - ST.liveLastTickLogT) >= minInterval then
+			ST.liveLastTickLogT = now
+			local liveTick = {
+				kind = "tick",
+				t = F.round2(now - ST.activeRound.startedClock),
+				x = frame.x,
+				z = frame.z,
+				hx = frame.hx,
+				hz = frame.hz,
+				spd = frame.spd,
+				sz = frame.sz,
+				val = frame.val,
+				mode = frame.mode,
+				strat = frame.strat,
+				rank = frame.rank,
+				boost = frame.boost,
+				stBoost = frame.stBoost,
+				fps = frame.fps,
+				dtMax = frame.dtMax,
+				escDeg = frame.escDeg,
+				bSide = frame.bSide,
+				wallMin = frame.wallMin,
+				localWall = frame.localWall,
+				tKind = frame.tKind,
+				tLbl = frame.tLbl,
+				tDist = frame.tDist,
+				bodyGap = frame.bodyGap,
+				threats = #topThreats > 0 and topThreats or nil,
+			}
+			-- Also attach nearest active Dice/Gift distance so we can diagnose any manual Dice/Gift takeover!
+			if #C.pickupCache.dice > 0 then
+				local nd, ndL = 1e9, nil
+				for _, pk in ipairs(C.pickupCache.dice) do
+					local dd = math.sqrt((pk.x - mpX) ^ 2 + (pk.z - mpZ) ^ 2)
+					if dd < nd then nd, ndL = dd, pk.label end
+				end
+				liveTick.nearDiceD = F.round1(nd)
+				liveTick.nearDiceLbl = ndL
+			end
+			if #C.pickupCache.gifts > 0 then
+				local ng, ngR = 1e9, 0
+				for _, pk in ipairs(C.pickupCache.gifts) do
+					local dd = math.sqrt((pk.x - mpX) ^ 2 + (pk.z - mpZ) ^ 2)
+					if (pk.rarity or 0) > ngR or ((pk.rarity or 0) == ngR and dd < ng) then
+						ng, ngR = dd, pk.rarity or 0
+					end
+				end
+				liveTick.nearGiftD = F.round1(ng)
+				liveTick.nearGiftR = ngR
+			end
+			F.appendLiveLine(liveTick, false, nil, false)
+		end
+	end
 end
 
 function F.finalizeAndSaveRound(reason, forceImmediate)
@@ -2377,6 +2731,19 @@ function F.finalizeAndSaveRound(reason, forceImmediate)
 		deathReplay = replayOut,
 	}
 
+	F.appendLiveLine({
+		kind = "round_end",
+		reason = reason or "ended",
+		durationSec = record.durationSec,
+		peakVal = record.peakValText,
+		killer = killerName,
+		rank = ST.currentLeaderboardRank,
+		diceCol = st.diceCollected,
+		diceMiss = st.diceMissed,
+		giftCol = st.giftsCollected,
+		giftMiss = st.giftsMissed,
+		errors = st.luaErrorCount,
+	}, false, nil, true)
 	store.rounds[#store.rounds + 1] = record
 	local savedToFile = F.persistLogStore(store)
 
@@ -3405,23 +3772,33 @@ function F.scanTargets(me, myStableSz, radius, safe, threatSnakes, threatHeads, 
 		end
 	end
 
+	-- Determine whether random floor cubes are now worthless (Mega-Scale >= 1Q / size >= 14 / #1 KING)
+	local megaLateGame = OPT.smartSkipWeakCubes and (
+		isKingMode
+		or (myExact and myExact >= 1e15)
+		or (mySize >= 14.0)
+	)
+
 	-- =========================================================
 	-- KING MODE (#1 ON LEADERBOARD): HUNT #2 -> #3 -> #4 RIVALS FULL-MAP!
 	-- (Immediately switches back to Climber Mode if anyone overtakes us!)
 	-- =========================================================
 	if isKingMode and OPT.huntSnakes and preySnakes then
-		-- Quick check: if we just killed a huge rival and massive high-tier loot cubes are right beside us (< 95 studs),
-		-- scoop them first so we don't leave giant Oc/Sp/Sx cubes behind!
+		-- Only scoop genuinely massive kill-loot cubes (>= myExact/32 or >= 84% of our head size) right beside us!
 		local lootCube, lootScore = nil, -1
 		for _, c in ipairs(v:GetChildren()) do
 			if c.Name == "Cube" and c:IsA("BasePart") then
 				local banUntil = C.unreachableTargets[c]
 				if not (banUntil and now < banUntil) then
 					local cp = c.Position
-					if cp.Y > -500 and cp.Y <= mpY + 18 and c.Size.X <= maxEdibleCubeSize and c.Size.X >= mySize * 0.72 then
+					if cp.Y > -500 and cp.Y <= mpY + 18 and c.Size.X <= maxEdibleCubeSize then
 						local d = math.sqrt((cp.X - mpX) ^ 2 + (cp.Z - mpZ) ^ 2)
 						if d < 105 then
-							if not (w and F.isSegmentBlockedByWall(w, mpX, mpZ, cp.X, cp.Z, myHalf, c.Size.X * 0.25)) then
+							local cEx = F.readExactCubeValue(c, false)
+							local highValLoot = (myExact and cEx)
+								and (cEx >= myExact / 32)
+								or (c.Size.X >= mySize * 0.84)
+							if highValLoot and not (w and F.isSegmentBlockedByWall(w, mpX, mpZ, cp.X, cp.Z, myHalf, c.Size.X * 0.25)) then
 								local sc = (c.Size.X * 100) / (d + 10)
 								if sc > lootScore then
 									lootScore = sc
@@ -3440,8 +3817,9 @@ function F.scanTargets(me, myStableSz, radius, safe, threatSnakes, threatHeads, 
 			ST.currentTargetRoot = nil
 			ST.currentTargetIsSnake = false
 			ST.currentTargetKind = "cube"
+			ST.currentTargetLabel = "GiantLoot"
 			ST.currentTargetRivalRank = 0
-			local lbl = ("%s LOOT CUBE: sz %.1f (d=%d)"):format(stratTag, lootCube.Size.X, math.floor(ld))
+			local lbl = ("%s GIANT LOOT: sz %.1f (d=%d)"):format(stratTag, lootCube.Size.X, math.floor(ld))
 			return lootCube, Vector3.new(lcp.X, mpY, lcp.Z), true, false, lbl
 		end
 
@@ -3599,10 +3977,18 @@ function F.scanTargets(me, myStableSz, radius, safe, threatSnakes, threatHeads, 
 							)
 						if not unsafe then
 							local ex = F.readExactCubeValue(c, false)
+							local sz = c.Size.X
+							if megaLateGame then
+								local worthIt = (myExact and ex)
+									and (ex >= myExact / 64)
+									or (sz >= mySize * 0.80)
+								if not worthIt then
+									continue
+								end
+							end
 							if ex then
 								exactCount = exactCount + 1
 							end
-							local sz = c.Size.X
 							recordMinSz(sz)
 							cands[#cands + 1] = {
 								kind = "cube",
@@ -3790,7 +4176,7 @@ function F.scanTargets(me, myStableSz, radius, safe, threatSnakes, threatHeads, 
 		end
 	end
 
-	if #cands == 0 and radius < 1e8 then
+	if #cands == 0 and (not megaLateGame) and radius < 1e8 then
 		addFloorCubes(1e9)
 	end
 
@@ -3799,8 +4185,9 @@ function F.scanTargets(me, myStableSz, radius, safe, threatSnakes, threatHeads, 
 		ST.currentTargetRoot = nil
 		ST.currentTargetIsSnake = false
 		ST.currentTargetKind = "none"
+		ST.currentTargetLabel = megaLateGame and "CenterPatrol" or ""
 		ST.currentTargetRivalRank = 0
-		return nil, nil, false, false, stratTag .. " Cruising open"
+		return nil, nil, false, false, stratTag .. (megaLateGame and " Center Patrol (waiting for Dice/Gifts)" or " Cruising open")
 	end
 
 	ST.lastExactRatio = exactCount / math.max(1, #cands)
@@ -4061,30 +4448,34 @@ function F.updateCircleAndTargetWatchdog(me, myStableSz, target, isSnake, threat
 			ST.lockBestDist = dist
 			ST.lockLastProgressT = now
 			ST.lockTouchStartT = 0
+			ST.diceUiWasActiveOnLock = (ST.currentTargetKind == "dice") and F.isDiceRollingUiActive() or false
 		else
 			-- =========================================================
-			-- v15.0 CENTER-PASS PICKUP VERIFICATION (Zero-Spin + Short Retry on Miss!)
+			-- v17.0 TRUE BULLSEYE PICKUP VERIFICATION (Fixes premature Dice drops!)
 			-- =========================================================
 			if ST.lockIsPickup then
-				local pHalf = math.min(math.max(target.Size.X, target.Size.Z) * 0.5, 14)
-				-- Tight center-pass radius so wide Oc/Sp snakes drive their head center straight through the pickup!
-				local centerDist = math.min(myHalf * 0.65 + pHalf * 0.55 + 3, 18)
-				local outerDist = myHalf + pHalf + 6
+				local pHalf = math.min(math.max(target.Size.X, target.Size.Z) * 0.5, 10)
+				-- True bullseye center radius (9 studs max so huge Dc snakes NEVER stop steering 18 studs short!)
+				local bullseyeDist = math.min(pHalf + 4.5, 9.5)
+				local outerDist = math.min(myHalf + pHalf + 4, 24)
 
-				-- 1. If Dice rolling/growing UI appeared right after we arrived -> CONFIRMED COLLECTED!
-				if ST.lockPickupKind == "dice" and ST.lockBestDist <= (outerDist + 22) and F.isDiceRollingUiActive() then
+				-- 1. ONLY confirm via Dice UI if the popup NEWLY appeared (false -> true) AFTER we got close!
+				local diceUiNow = (ST.lockPickupKind == "dice") and F.isDiceRollingUiActive() or false
+				if not diceUiNow then
+					ST.diceUiWasActiveOnLock = false
+				elseif (not ST.diceUiWasActiveOnLock) and ST.lockBestDist <= (outerDist + 10) then
 					F.recordPickupOutcome(true, ST.lockPickupKind, ST.lockPickupLabel, ST.lockBestDist, dist, ST.lockPickupY, mp.Y, myStableSz, now - ST.lockStartT, "dice_ui_triggered")
 					F.blacklistTargetAndRoot(target, ST.lockPickupRoot, now + 26)
 					C.trailBuf = {}
 					return true
 				end
 
-				-- 2. Latch touch ONLY on genuine center-pass OR after passing closest approach within outerDist
+				-- 2. Latch touch ONLY on true bullseye (<= 9.5 studs) OR after genuinely overshooting closest pass!
 				local touchedT = C.pickupTouchedAt[target] or (ST.lockPickupRoot and C.pickupTouchedAt[ST.lockPickupRoot])
 				if not touchedT then
-					local centerHit = (dist <= centerDist)
-					local passedClosest = (ST.lockBestDist <= outerDist) and (dist > ST.lockBestDist + 6)
-					if centerHit or passedClosest then
+					local bullseyeHit = (dist <= bullseyeDist)
+					local passedClosest = (ST.lockBestDist <= outerDist) and (dist > ST.lockBestDist + 7.5)
+					if bullseyeHit or passedClosest then
 						touchedT = now
 						C.pickupTouchedAt[target] = now
 						if ST.lockPickupRoot then
@@ -4093,18 +4484,16 @@ function F.updateCircleAndTargetWatchdog(me, myStableSz, target, isSnake, threat
 					end
 				end
 
-				-- 3. After 0.24s post-touch confirm, verify whether the pickup ACTUALLY got collected!
-				if touchedT and (now - touchedT) >= 0.24 then
+				-- 3. After 0.30s post-bullseye confirm, verify whether the pickup ACTUALLY disappeared!
+				if touchedT and (now - touchedT) >= 0.30 then
 					local stillThere = F.isPickupStillPresent(target, ST.lockPickupRoot, ST.lockPickupKind)
 					if not stillThere then
-						-- Confirmed collected!
 						F.recordPickupOutcome(true, ST.lockPickupKind, ST.lockPickupLabel, ST.lockBestDist, dist, ST.lockPickupY, mp.Y, myStableSz, now - ST.lockStartT, "collected_verified")
 						F.blacklistTargetAndRoot(target, ST.lockPickupRoot, now + 24)
 					else
-						-- Still sitting on floor (server latency / spawn warmup / off-center graze):
-						-- Log exact miss telemetry and apply SHORT 3.5s retry cooldown so we NEVER spin and sweep back cleanly!
+						-- Still sitting on floor -> log exact miss diagnostics & apply SHORT 2.5s retry (never 26s!)
 						F.recordPickupOutcome(false, ST.lockPickupKind, ST.lockPickupLabel, ST.lockBestDist, dist, target.Position.Y, mp.Y, myStableSz, now - ST.lockStartT, "still_present_after_pass")
-						F.blacklistTargetAndRoot(target, ST.lockPickupRoot, now + 3.5)
+						F.blacklistTargetAndRoot(target, ST.lockPickupRoot, now + 2.5)
 					end
 					C.trailBuf = {}
 					return true
@@ -4301,10 +4690,33 @@ function F.stepSteer()
 	local arena = F.getArenaGeometry(genv.MERGE_WORLD, mp.X, mp.Z, myHalf, me)
 	local isKingMode, myRank = F.updateLeaderboardStrategy(me, myStableSz, threatHeads, preySnakes)
 
+	-- Track user manual override transitions (turning Smart Auto Play OFF to fix something, then back ON)
+	local botWantsSteer = OPT.playOn or OPT.godOn or OPT.auraOn or OPT.godFarm
+	if not botWantsSteer then
+		if not ST.wasBotPaused then
+			ST.wasBotPaused = true
+			ST.userOverrideStartT = now
+			F.logUserAction("manual_override_start", {
+				lastTargetKind = ST.currentTargetKind,
+				lastTargetLbl = ST.currentTargetLabel,
+				pos = { x = F.round1(mp.X), z = F.round1(mp.Z) },
+			})
+		end
+	elseif ST.wasBotPaused then
+		ST.wasBotPaused = false
+		if ST.userOverrideStartT > 0 then
+			F.logUserAction("manual_override_end", {
+				durationSec = F.round1(now - ST.userOverrideStartT),
+				pos = { x = F.round1(mp.X), z = F.round1(mp.Z) },
+			})
+			ST.userOverrideStartT = 0
+		end
+	end
+
 	local dir = nil
 	local wantBoost = OPT.autoBoostOn or OPT.speedOn
 	local brakingForTurn = false
-	local activeMode = "CRUISE"
+	local activeMode = botWantsSteer and "CRUISE" or "MANUAL"
 	local activeTarget = nil
 	local activeTargetDist = nil
 
@@ -4421,14 +4833,28 @@ function F.stepSteer()
 					wantBoost = baseBoost
 				end
 			else
-				local openPref = (arena.wallPressure > 0.25 and arena.openMag > 1)
-					and Vector3.new(arena.openUX, 0, arena.openUZ)
-					or ST.currentHeading
+				-- Smart Center Patrol: orbit the central 30% of the arena so every new DiceNormal/Small Gift spawn is close!
+				local dxC, dzC = arena.cx - mp.X, arena.cz - mp.Z
+				local dCenter = math.sqrt(dxC * dxC + dzC * dzC)
+				local patrolR = math.min(arena.hx, arena.hz) * 0.28
+				local openPref
+				if dCenter > patrolR and dCenter > 10 then
+					openPref = Vector3.new(dxC / dCenter, 0, dzC / dCenter)
+				elseif dCenter > 8 then
+					-- Gentle circular cruise around arena center
+					local ux, uz = dxC / dCenter, dzC / dCenter
+					local tx, tz = -uz, ux
+					local bx, bz = tx * 0.85 + ux * 0.15, tz * 0.85 + uz * 0.15
+					local bm = math.sqrt(bx * bx + bz * bz)
+					openPref = bm > 0.01 and Vector3.new(bx / bm, 0, bz / bm) or ST.currentHeading
+				else
+					openPref = ST.currentHeading or RAYS_24[1]
+				end
 				dir = F.pickBestSafeDir(me, myStableSz, openPref, threatSnakes, threatHeads)
 				if OPT.godFarm and OPT.alwaysBoostSmart then
 					wantBoost = true
 				end
-				activeMode = "CRUISE"
+				activeMode = "PATROL"
 			end
 			ST.targetDebugText = brakingForTurn and (lbl .. " [TURN]") or lbl
 		elseif OPT.auraOn then
@@ -4549,6 +4975,7 @@ m3:CreateToggle({
 	Name = "Smart auto play",
 	Callback = function(on)
 		OPT.godFarm = on
+		F.logUserAction("toggle_smart_auto_play", { enabled = on })
 		if on then
 			genv.MERGE_INF = true
 		else
@@ -4594,6 +5021,16 @@ m3:CreateToggle({
 	Callback = function(on)
 		OPT.smartLeaderboardStrategy = on
 		C.targetCache.t = 0
+		F.logUserAction("toggle_smart_king_strategy", { enabled = on })
+	end,
+})
+m3:CreateToggle({
+	Name = "Skip worthless cubes when huge (patrol center for Dice/Gifts)",
+	Default = true,
+	Callback = function(on)
+		OPT.smartSkipWeakCubes = on
+		C.targetCache.t = 0
+		F.logUserAction("toggle_skip_weak_cubes", { enabled = on })
 	end,
 })
 m3:CreateSlider({
@@ -4961,6 +5398,38 @@ logSec:CreateToggle({
 		OPT.autoLogRounds = on
 	end,
 })
+logSec:CreateToggle({
+	Name = "Real-time live stream (" .. CONFIG.LIVE_LOG_FILE .. ") [USER]/[BOT]",
+	Default = true,
+	Callback = function(on)
+		OPT.liveTelemetry = on
+	end,
+})
+logSec:CreateButton({
+	Name = "Copy live_round.json (current round stream)",
+	Callback = function()
+		F.flushLiveTelemetry(true)
+		local raw = nil
+		if ST.fsSupported and type(isfile) == "function" and isfile(CONFIG.LIVE_LOG_FILE) then
+			local okR, txt = pcall(readfile, CONFIG.LIVE_LOG_FILE)
+			if okR and type(txt) == "string" and #txt > 0 then
+				raw = txt
+			end
+		end
+		if not raw and #C.liveAllLines > 0 then
+			raw = table.concat(C.liveAllLines, "
+") .. "
+"
+		end
+		local copyFn = setclipboard or toclipboard
+		if raw and copyFn then
+			pcall(copyFn, raw)
+			F.N("Live Telemetry", ("Copied %d live lines (%d chars)"):format(ST.liveLinesWritten, #raw))
+		else
+			F.N("Live Telemetry", ("Lines logged: %d — file: %s"):format(ST.liveLinesWritten, CONFIG.LIVE_LOG_FILE))
+		end
+	end,
+})
 
 logSec:CreateButton({
 	Name = "Save live round snapshot now",
@@ -5163,9 +5632,18 @@ genv.MERGE_CLEANUP = function()
 		ST.steerConn:Disconnect()
 		ST.steerConn = nil
 	end
+	F.flushLiveTelemetry(true)
 	if ST.pickupAddedConn then
 		ST.pickupAddedConn:Disconnect()
 		ST.pickupAddedConn = nil
+	end
+	if ST.inputBeganConn then
+		ST.inputBeganConn:Disconnect()
+		ST.inputBeganConn = nil
+	end
+	if ST.inputChangedConn then
+		ST.inputChangedConn:Disconnect()
+		ST.inputChangedConn = nil
 	end
 	if ST.idle then
 		ST.idle:Disconnect()
