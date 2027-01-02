@@ -1,4 +1,4 @@
--- Merge.io — Standalone Merged Script (v26.0 — Auto-ZIP Telemetry Compressor + Evade-Safe Pickup Lock + v25 UI Fixes)
+-- Merge.io — Standalone Merged Script (v27.0 — Head-Only Bailout Fix + Starter-Snake Guard + Verified Pure-ASCII ZIP/Bundle Archiver)
 -- Replaces Skyline Network Loader + Loader Core + Merge.io.lua
 -- Load via: loadstring(game:HttpGet("https://raw.githubusercontent.com/AdaptCharm/lua/main/Merge.io.lua?t=" .. os.time()))()
 
@@ -6,13 +6,15 @@ local CONFIG = {
 	GAME_ID = 10780713236, -- Merge.io Universe/GameId
 	ENFORCE_GAME_ID = true,
 	UI_LIB_URL = "https://gitlab.com/skyline-network-team/skyline-network/-/raw/main/Skyline%20Network/Skyline%20Network%20UI.luau?ref_type=heads",
-	SCRIPT_VERSION = "26.0",
+	SCRIPT_VERSION = "27.0",
 	LOG_FOLDER = "MergeIO_Logs",
 	LOG_FILE = "MergeIO_Logs/rounds.json",
 	LIVE_LOG_FILE = "MergeIO_Logs/live_round.json",
 	VISITED_SERVERS_FILE = "MergeIO_Logs/visited_servers.json",
 	HANDOFF_FILE = "MergeIO_Logs/handoff.json",
-	ZIP_FILE = "MergeIO_Logs.zip",
+	ZIP_FILE = "MergeIO_Logs/MergeIO_Logs.zip",
+	ZIP_ROOT_MIRROR = "MergeIO_Logs.zip",
+	BUNDLE_FILE = "MergeIO_Logs/all_logs_bundle.json",
 	ZIP_LIVE_INTERVAL_SEC = 12.0,
 	GITHUB_RAW_URL = "https://raw.githubusercontent.com/AdaptCharm/lua/main/Merge.io.lua",
 	LIVE_FLUSH_SEC = 0.75,
@@ -474,17 +476,21 @@ end
 function F.getMyExactValue(me)
 	local now = os.clock()
 	local myStableSz = me and F.getStableSizeX(me, now) or 0
+	-- While spawning (sz < 3.45), ignore stale leaderboard/cached mega-values from a previous run!
+	if myStableSz < 3.45 then
+		return nil
+	end
 	local hudVal = C.hudLeaderboardCache and C.hudLeaderboardCache.myValue or nil
-	if hudVal and (myStableSz >= 28.2 or myStableSz < 3.45 or F.isValueConsistentWithSize(hudVal, myStableSz)) then
+	if hudVal and (myStableSz >= 28.2 or F.isValueConsistentWithSize(hudVal, myStableSz)) then
 		ST.lastKnownMyExact = hudVal
 		return hudVal
 	end
 	local v = me and F.readExactCubeValue(me, true) or nil
-	if v and (myStableSz >= 28.2 or myStableSz < 3.45 or F.isValueConsistentWithSize(v, myStableSz)) then
+	if v and (myStableSz >= 28.2 or F.isValueConsistentWithSize(v, myStableSz)) then
 		ST.lastKnownMyExact = v
 		return v
 	end
-	if myStableSz >= 3.45 and myStableSz < 28.2 then
+	if myStableSz < 28.2 then
 		local pv = F.sizeToValue(myStableSz)
 		ST.lastKnownMyExact = pv
 		return pv
@@ -602,6 +608,7 @@ OPT.bailoutHopGap = 64 -- Trigger pre-cached Server Hop when doomed (0 safe rays
 OPT.bailoutTailGap = 54 -- Pre-combat tail guard: Server Hop BEFORE a closing killer bites ANY of our tail cubes!
 OPT.bailoutKickGap = 24 -- Last-split-second hard disconnect (LP:Kick) ONLY inside this REAL gap (never from 100+ studs!)
 OPT.bailoutAllowKick = true -- Allow LP:Kick fail-safe if teleport hasn't finished (turn OFF for 100% AFK Server-Hop-only)
+OPT.bailoutSkipTiny = true -- Never emergency-hop/kick tiny starter snakes (< 1M / sz 9.0)
 OPT.bailoutDryRun = false -- Test/Verify mode: notifies & logs when bailout WOULD trigger without actually hopping/kicking
 OPT.bailoutAutoReload = true -- Auto-queue script via queue_on_teleport when hopping servers
 OPT.hopAwayFromGiants = false -- Proactively hop away from any server containing a strictly bigger giant snake
@@ -736,6 +743,9 @@ ST.zipDirty = false
 ST.lastZipClock = 0
 ST.lastZipBytes = 0
 ST.lastZipRawBytes = 0
+ST.lastZipError = nil
+ST.lastZipMode = "none"
+ST.zipBinaryBlocked = false
 C.livePendingLines = {}
 C.liveAllLines = {}
 C.trailBuf = {}
@@ -2252,8 +2262,22 @@ function F.checkEmergencyBailout(me, myStableSz, evadeTag, closestGap, threatHea
 		return false
 	end
 
+	-- Don't kick/hop tiny starter snakes (< 1M / sz < 9.0) — they regrow in seconds and shouldn't interrupt overnight AFK!
+	if OPT.bailoutSkipTiny then
+		local mySz = myStableSz or (me and me.Size.X) or 0
+		local myEx = ST.lastKnownMyExact
+		if mySz < 8.95 and (not myEx or myEx < 1e6) then
+			ST.emergencyZeroSafeStartT = 0
+			ST.fastPursuerStartT = 0
+			ST.relentlessChaseStartT = 0
+			return false
+		end
+	end
+
 	local now = os.clock()
-	local worstGap = closestGap or 1e9
+	-- CRITICAL FIX (v27.0): Compute worstGap STRICTLY from threat HEADS — NEVER from harmless body/tail segments!
+	-- (In Round #8, passing 6.8 studs from a giant's tail while its HEAD was 243.6 studs away falsely triggered contact_gap!)
+	local worstGap = 1e9
 	local worstEffGap = 1e9
 	local worstSpd = 0
 	local worstClosing = 0
@@ -2315,7 +2339,7 @@ function F.checkEmergencyBailout(me, myStableSz, evadeTag, closestGap, threatHea
 	-- Only fires if OPT.bailoutAllowKick is ON. If we are ALREADY combat-tagged, hold off unless head contact is literally unavoidable (<= 16 studs)!
 	if OPT.bailoutAllowKick then
 		local imminentReason = nil
-		if worstGap <= 16 then
+		if worstGap <= 10 or (worstGap <= 16 and worstClosing > 8) then
 			imminentReason = "contact_gap"
 		elseif not alreadyInCombat then
 			if worstGap <= OPT.bailoutKickGap and worstClosing > 15 and safeRays <= 1 then
@@ -4244,7 +4268,7 @@ function F.buildZipArchive(entries, yieldAsync)
 		end
 		local compLen = #payload
 
-		local lfh = "PK"
+		local lfh = string.char(80, 75, 3, 4)
 			.. zipU16(20) .. zipU16(0) .. zipU16(method)
 			.. zipU16(dosTime) .. zipU16(dosDate)
 			.. zipU32(crc) .. zipU32(compLen) .. zipU32(rawLen)
@@ -4254,7 +4278,7 @@ function F.buildZipArchive(entries, yieldAsync)
 		localParts[#localParts + 1] = lfh
 		localParts[#localParts + 1] = payload
 
-		local cdh = "PK"
+		local cdh = string.char(80, 75, 1, 2)
 			.. zipU16(20) .. zipU16(20) .. zipU16(0) .. zipU16(method)
 			.. zipU16(dosTime) .. zipU16(dosDate)
 			.. zipU32(crc) .. zipU32(compLen) .. zipU32(rawLen)
@@ -4267,7 +4291,7 @@ function F.buildZipArchive(entries, yieldAsync)
 	end
 
 	local cdStr = table.concat(centralParts)
-	local eocd = "PK"
+	local eocd = string.char(80, 75, 5, 6)
 		.. zipU16(0) .. zipU16(0)
 		.. zipU16(#entries) .. zipU16(#entries)
 		.. zipU32(#cdStr) .. zipU32(offset)
@@ -4276,16 +4300,44 @@ function F.buildZipArchive(entries, yieldAsync)
 	return table.concat(localParts) .. cdStr .. eocd
 end
 
+function F.writeVerifiedZipFile(path, zipBytes)
+	local okW, errW = pcall(writefile, path, zipBytes)
+	if not okW then
+		return false, "writefile err: " .. tostring(errW):sub(1, 70)
+	end
+	local okR, readBack = pcall(readfile, path)
+	if not okR or type(readBack) ~= "string" then
+		return false, "readback failed"
+	end
+	if #readBack ~= #zipBytes then
+		-- Executor truncated binary NUL bytes (C-string writefile) — remove broken zip!
+		if type(delfile) == "function" then
+			pcall(delfile, path)
+		end
+		return false, ("binary truncated (%d/%d bytes)"):format(#readBack, #zipBytes)
+	end
+	return true, nil
+end
+
 function F.compressTelemetryLogsNow(sync)
 	if not ST.fsSupported then
-		return false, 0, 0
+		ST.lastZipError = "filesystem unsupported"
+		return false, 0, 0, ST.lastZipError
 	end
 	if ST.zipBusy then
 		ST.zipDirty = true
-		return false, ST.lastZipBytes, ST.lastZipRawBytes
+		return false, ST.lastZipBytes, ST.lastZipRawBytes, "busy"
 	end
 	ST.zipBusy = true
 	ST.zipDirty = false
+
+	pcall(function()
+		if type(isfolder) == "function" and type(makefolder) == "function" then
+			if not isfolder(CONFIG.LOG_FOLDER) then
+				makefolder(CONFIG.LOG_FOLDER)
+			end
+		end
+	end)
 
 	local targetFiles = {
 		CONFIG.LOG_FILE,
@@ -4296,35 +4348,86 @@ function F.compressTelemetryLogsNow(sync)
 	local entries = {}
 	local rawTotal = 0
 	for _, path in ipairs(targetFiles) do
-		local okE, exists = pcall(function()
-			return type(isfile) == "function" and isfile(path)
-		end)
-		if okE and exists then
-			local okR, content = pcall(readfile, path)
-			if okR and type(content) == "string" then
-				entries[#entries + 1] = { name = path, data = content }
-				rawTotal = rawTotal + #content
-			end
+		local okR, content = pcall(readfile, path)
+		if okR and type(content) == "string" and #content > 0 then
+			entries[#entries + 1] = { name = path, data = content }
+			rawTotal = rawTotal + #content
 		end
 	end
 
 	if #entries == 0 then
 		ST.zipBusy = false
-		return false, 0, 0
+		ST.lastZipError = "no log files yet"
+		return false, 0, 0, ST.lastZipError
 	end
 
-	local yieldAsync = not sync
-	local okZip, zipBytes = pcall(F.buildZipArchive, entries, yieldAsync)
-	local okWrite = false
-	if okZip and type(zipBytes) == "string" and #zipBytes > 22 then
-		okWrite = pcall(writefile, CONFIG.ZIP_FILE, zipBytes)
-		if okWrite then
-			ST.lastZipClock = os.clock()
-			ST.lastZipBytes = #zipBytes
-			ST.lastZipRawBytes = rawTotal
-			local kbZip = math.max(1, math.floor(#zipBytes / 1024 + 0.5))
-			ST.logStatusText = ("Rounds: %d | %s (%dKB)"):format(ST.loggedRoundsCount, CONFIG.ZIP_FILE, kbZip)
+	local okFinal = false
+	local outBytes = 0
+	local outErr = nil
+
+	-- 1. Try writing a real verified PKZIP archive (inside MergeIO_Logs/ + root mirror) unless executor is known to block binary/.zip
+	if not ST.zipBinaryBlocked then
+		local yieldAsync = not sync
+		local okZip, zipBytes = pcall(F.buildZipArchive, entries, yieldAsync)
+		if okZip and type(zipBytes) == "string" and #zipBytes > 22 then
+			local okW, errW = F.writeVerifiedZipFile(CONFIG.ZIP_FILE, zipBytes)
+			if okW then
+				okFinal = true
+				outBytes = #zipBytes
+				ST.lastZipMode = "zip"
+				ST.lastZipError = nil
+				-- Best-effort mirror at workspace root as well
+				pcall(F.writeVerifiedZipFile, CONFIG.ZIP_ROOT_MIRROR, zipBytes)
+				local kbZip = math.max(1, math.floor(#zipBytes / 1024 + 0.5))
+				ST.logStatusText = ("Rounds: %d | %s (%dKB)"):format(ST.loggedRoundsCount, CONFIG.ZIP_FILE, kbZip)
+			else
+				outErr = errW
+				if errW and (errW:find("truncated") or errW:lower():find("extension") or errW:lower():find("blocked") or errW:lower():find("invalid")) then
+					ST.zipBinaryBlocked = true
+				end
+			end
+		else
+			outErr = "zip encode err: " .. tostring(zipBytes):sub(1, 70)
 		end
+	else
+		outErr = "executor blocks binary .zip"
+	end
+
+	-- 2. Guaranteed 1-file fallback if executor blocks .zip or truncates binary NULs: MergeIO_Logs/all_logs_bundle.json!
+	if not okFinal then
+		local bundle = {
+			schemaVersion = "bundle-1.0",
+			scriptVersion = CONFIG.SCRIPT_VERSION,
+			createdAt = os.date("!%Y-%m-%dT%H:%M:%SZ"),
+			zipFallbackReason = outErr,
+			files = {},
+		}
+		for _, ent in ipairs(entries) do
+			bundle.files[ent.name] = ent.data
+		end
+		local okEnc, encStr = pcall(function() return HttpService:JSONEncode(bundle) end)
+		if okEnc and type(encStr) == "string" then
+			local okBW, errBW = pcall(writefile, CONFIG.BUNDLE_FILE, encStr)
+			if okBW then
+				okFinal = true
+				outBytes = #encStr
+				ST.lastZipMode = "bundle"
+				ST.lastZipError = outErr
+				local kbB = math.max(1, math.floor(#encStr / 1024 + 0.5))
+				ST.logStatusText = ("Rounds: %d | %s (%dKB, zip blocked)"):format(ST.loggedRoundsCount, CONFIG.BUNDLE_FILE, kbB)
+			else
+				outErr = tostring(outErr) .. " | bundle err: " .. tostring(errBW):sub(1, 50)
+			end
+		end
+	end
+
+	if okFinal then
+		ST.lastZipClock = os.clock()
+		ST.lastZipBytes = outBytes
+		ST.lastZipRawBytes = rawTotal
+	else
+		ST.lastZipError = outErr
+		ST.logStatusText = ("Rounds: %d | ZIP err: %s"):format(ST.loggedRoundsCount, tostring(outErr):sub(1, 48))
 	end
 
 	ST.zipBusy = false
@@ -4332,7 +4435,7 @@ function F.compressTelemetryLogsNow(sync)
 		ST.zipDirty = false
 		task.spawn(F.compressTelemetryLogsNow, false)
 	end
-	return okWrite, ST.lastZipBytes, rawTotal
+	return okFinal, outBytes, rawTotal, outErr
 end
 
 function F.scheduleTelemetryZip(forceImmediate, sync)
@@ -7548,6 +7651,9 @@ function F.setBoostState(want, now)
 end
 
 function F.stepSteer()
+	if ST.bailoutKicked then
+		return
+	end
 	local me = F.myCube()
 	if not me then
 		if OPT.autoLogRounds and ST.activeRound and not ST.pendingSave then
@@ -8204,6 +8310,14 @@ m4:CreateToggle({
 	end,
 })
 m4:CreateToggle({
+	Name = "Skip Bailout on tiny starter snakes (< 1M / sz 9)",
+	Default = true,
+	Callback = function(on)
+		OPT.bailoutSkipTiny = on
+		F.logUserAction("toggle_bailout_skip_tiny", { enabled = on })
+	end,
+})
+m4:CreateToggle({
 	Name = "Bailout Dry-Run Test Mode (notify only — no hop/kick)",
 	Default = false,
 	Callback = function(on)
@@ -8676,15 +8790,21 @@ logSec:CreateToggle({
 	end,
 })
 logSec:CreateButton({
-	Name = "Compress " .. CONFIG.ZIP_FILE .. " now",
+	Name = "Compress logs now (" .. CONFIG.ZIP_FILE .. ")",
 	Callback = function()
 		F.flushLiveTelemetry(true)
-		local ok, zBytes, rBytes = F.compressTelemetryLogsNow(true)
+		ST.zipBinaryBlocked = false -- Re-test binary .zip on manual click
+		local ok, zBytes, rBytes, errInfo = F.compressTelemetryLogsNow(true)
 		if ok then
-			local pct = rBytes > 0 and math.floor((1 - zBytes / rBytes) * 100 + 0.5) or 0
-			F.N("Telemetry ZIP", ("Saved %s (%dKB, -%d%%)"):format(CONFIG.ZIP_FILE, math.max(1, math.floor(zBytes / 1024 + 0.5)), pct))
+			local kb = math.max(1, math.floor(zBytes / 1024 + 0.5))
+			if ST.lastZipMode == "zip" then
+				local pct = rBytes > 0 and math.floor((1 - zBytes / rBytes) * 100 + 0.5) or 0
+				F.N("Telemetry ZIP", ("Saved %s (%dKB, -%d%%)"):format(CONFIG.ZIP_FILE, kb, pct))
+			else
+				F.N("Telemetry Bundle", ("Executor blocked .zip (%s) -> saved %s (%dKB)"):format(tostring(errInfo), CONFIG.BUNDLE_FILE, kb))
+			end
 		else
-			F.N("Telemetry ZIP", "No telemetry files found to zip yet")
+			F.N("Telemetry ZIP Failed", tostring(errInfo or "unknown error"))
 		end
 	end,
 })
