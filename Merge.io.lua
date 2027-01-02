@@ -1,4 +1,4 @@
--- Merge.io — Standalone Merged Script (v20.0 — Small-Snake Kill Fix + Zero Flip-Flop Targeting + Scaled Evasion + 60 FPS CLIMB Optimization)
+-- Merge.io — Standalone Merged Script (v21.0 — Auto Perks & Smart Dash + Kill-Before-Dice Combo + True Value KING Hunt + Auto Playtime/Wheel/Points/Gems)
 -- Replaces Skyline Network Loader + Loader Core + Merge.io.lua
 -- Load via: loadstring(game:HttpGet("https://raw.githubusercontent.com/AdaptCharm/lua/main/Merge.io.lua?t=" .. os.time()))()
 
@@ -6,7 +6,7 @@ local CONFIG = {
 	GAME_ID = 10780713236, -- Merge.io Universe/GameId
 	ENFORCE_GAME_ID = true,
 	UI_LIB_URL = "https://gitlab.com/skyline-network-team/skyline-network/-/raw/main/Skyline%20Network/Skyline%20Network%20UI.luau?ref_type=heads",
-	SCRIPT_VERSION = "20.0",
+	SCRIPT_VERSION = "21.0",
 	LOG_FOLDER = "MergeIO_Logs",
 	LOG_FILE = "MergeIO_Logs/rounds.json",
 	LIVE_LOG_FILE = "MergeIO_Logs/live_round.json",
@@ -351,7 +351,7 @@ function F.readExactCubeValue(part, checkModelFallback)
 	local lbl, lastTxt, val = F.findNumericLabel(part)
 
 	if not val and checkModelFallback and part.Parent and part.Parent.Name == "Snake" then
-		for _, ch in ipairs(part.Parent:GetChildren()) do
+		for _, ch in ipairs(part.Parent:GetDescendants()) do
 			if ch:IsA("BillboardGui") or ch:IsA("SurfaceGui") then
 				lbl, lastTxt, val = F.findNumericLabel(ch)
 				if val then
@@ -404,6 +404,35 @@ function F.getMyExactValue(me)
 		return C.hudLeaderboardCache.myValue
 	end
 	return ST.lastKnownMyExact
+end
+
+C.snakeNameCache = setmetatable({}, { __mode = "k" })
+function F.readSnakeOwnerName(snakeModel)
+	if not snakeModel then
+		return nil
+	end
+	local now = os.clock()
+	local cached = C.snakeNameCache[snakeModel]
+	if cached and (now - cached.t) < 2.0 then
+		return cached.name
+	end
+	local found = nil
+	pcall(function()
+		for _, d in ipairs(snakeModel:GetDescendants()) do
+			if d:IsA("TextLabel") and d.Visible then
+				local txt = d.Text
+				if type(txt) == "string" and txt ~= "" then
+					local clean = txt:gsub("<[^>]+>", ""):match("^%s*(.-)%s*$")
+					if clean and #clean >= 2 and #clean <= 28 and not F.parseValueText(clean) and not clean:match("^%d+$") then
+						found = clean
+						break
+					end
+				end
+			end
+		end
+	end)
+	C.snakeNameCache[snakeModel] = { t = now, name = found }
+	return found
 end
 
 -- =========================================================
@@ -469,6 +498,13 @@ OPT.targetPowerups = false -- PRIORITY #3: PowerOrbs OFF by default (Orb/Ring lo
 OPT.smartLeaderboardStrategy = true -- Auto-switch: KING #1 (hunt #2/#3/#4 rivals) <-> CLIMBER #2+ (evade + rapid growth)
 OPT.smartSkipWeakCubes = true -- Automatically skip worthless low-tier floor cubes once huge / #1 (patrol center for Dice & Rare Gifts!)
 OPT.liveTelemetry = true -- Stream real-time current-round telemetry to MergeIO_Logs/live_round.json with [USER]/[BOT] prefixes
+OPT.killBeforeDice = true -- Smart Kill-Before-Dice: finish a close high-value kill first, THEN multiply with Dice!
+OPT.autoPlaytimeGifts = true -- Auto-claim Playtime Gifts (including 1h Big Prize) by default
+OPT.autoSpinWheel = true -- Auto-spin FREE Wheel spins by default (never clicks Robux spins!)
+OPT.autoSpendPoints = true -- Auto-spend free level-up Stat Points by default
+OPT.autoGemUpgrades = true -- Auto-upgrade abilities with free Gems/Diamonds (strictly Robux-safe)
+OPT.autoPickPerks = true -- Auto-open red Perk Card button & pick best growth/speed card (Turbo, Double Dash, Magnet, etc.)
+OPT.autoUseActivePerk = true -- Auto-trigger active perk (Dash / Double Dash) for lunge-kills, Dice sprints & escapes!
 OPT.emergencyBailout = true -- NEVER DIE: Auto-Server-Hop (or instant disconnect fallback) when trapped & about to be killed!
 OPT.bailoutHopGap = 58 -- Trigger pre-cached Server Hop when doomed (0 safe rays) within this gap (studs)
 OPT.bailoutKickGap = 26 -- Last-split-second hard disconnect (LP:Kick) if killer closes inside this gap before teleport finishes
@@ -522,6 +558,16 @@ ST.lockTouchStartT = 0
 C.pickupTouchedAt = setmetatable({}, { __mode = "k" }) -- [part/root] = firstTouchClock (NEVER resets on overshoot!)
 C.pickupMissCount = setmetatable({}, { __mode = "k" }) -- [part/root] = consecutive miss count for exponential backoff
 ST.lastKnownMyExact = nil
+ST.lastDashUseT = 0
+ST.lastPerkCheckT = 0
+ST.perkPickerBusy = false
+ST.perksPickedCount = 0
+ST.lastPerkPickedName = "none"
+ST.activePerkReady = false
+ST.activePerkName = "none"
+ST.wheelSpinsUsed = 0
+ST.gemUpgradesBought = 0
+C.diceKillStartedAt = setmetatable({}, { __mode = "k" }) -- [dicePart] = clock when Kill-Before-Dice started
 ST.bailoutInProgress = false
 ST.bailoutStartedT = 0
 ST.bailoutKicked = false
@@ -1714,9 +1760,19 @@ end
 
 -- Assigns live rival rank (2, 3, 4, ...) to every edible snake and selects KING vs CLIMB mode!
 function F.updateLeaderboardStrategy(me, myStableSz, threatHeads, preySnakes)
-	local hudRank, topNames = F.readHudLeaderboard()
+	local hudRank, topNames, _, topEntries = F.readHudLeaderboard()
 	local mySize = myStableSz or me.Size.X
 	local myExact = F.getMyExactValue(me)
+
+	-- Build fast lookup map of HUD Top Cubes! leaderboard entries by lowercase username
+	local hudByName = {}
+	if topEntries then
+		for _, ent in ipairs(topEntries) do
+			if ent.name and ent.name ~= "" then
+				hudByName[ent.name:lower()] = ent
+			end
+		end
+	end
 
 	local biggerCount = 0
 	for _, th in ipairs(threatHeads) do
@@ -1731,20 +1787,41 @@ function F.updateLeaderboardStrategy(me, myStableSz, threatHeads, preySnakes)
 		end
 	end
 
-	-- Rank all edible full-prey snakes descending by real size/value (top rival = #2 when we are #1!)
+	-- Match every edible full-prey snake to its true HUD leaderboard rank & exact value!
 	local edibleRivals = {}
 	if preySnakes then
 		for _, sn in ipairs(preySnakes) do
 			sn.rivalRank = nil
+			sn.hudMatchedRank = nil
 			if sn.fullPrey then
+				local ownerName = F.readSnakeOwnerName(sn.model)
+				sn.ownerName = ownerName
+				if ownerName then
+					local hudEnt = hudByName[ownerName:lower()]
+					if hudEnt then
+						sn.hudMatchedRank = hudEnt.rank
+						if hudEnt.val and (not sn.headExact or hudEnt.val > sn.headExact) then
+							sn.headExact = hudEnt.val
+						end
+					end
+				end
 				edibleRivals[#edibleRivals + 1] = sn
 			end
 		end
 	end
 
 	table.sort(edibleRivals, function(a, b)
+		if a.hudMatchedRank and b.hudMatchedRank and a.hudMatchedRank ~= b.hudMatchedRank then
+			return a.hudMatchedRank < b.hudMatchedRank
+		end
 		if a.headExact and b.headExact and a.headExact ~= b.headExact then
 			return a.headExact > b.headExact
+		end
+		if a.headExact and not b.headExact then
+			return true
+		end
+		if b.headExact and not a.headExact then
+			return false
 		end
 		return a.headSize > b.headSize
 	end)
@@ -1763,7 +1840,7 @@ function F.updateLeaderboardStrategy(me, myStableSz, threatHeads, preySnakes)
 
 	local rankBase = (effectiveRank == 1) and 1 or effectiveRank
 	for idx, sn in ipairs(edibleRivals) do
-		sn.rivalRank = rankBase + idx -- When we are #1: biggest edible rival = #2, next = #3, next = #4!
+		sn.rivalRank = sn.hudMatchedRank or (rankBase + idx)
 	end
 
 	local isKing = OPT.smartLeaderboardStrategy
@@ -2220,6 +2297,601 @@ function F.evaluateServerHunter(me, myStableSz, isKingMode, threatHeads, preySna
 			math.max(0, OPT.hunterDrySec - dryTime), #C.serverPool
 		)
 	end
+end
+
+
+-- =========================================================
+
+-- =========================================================
+-- AUTO REWARDS, GEM UPGRADES, PERK CARD PICKER & SMART DASH (v21.0)
+-- Strictly Robux-safe: NEVER clicks any button containing Robux prices/icons/keywords!
+-- =========================================================
+local ROBUX_BLOCK_WORDS = {
+	"robux", "r$", "+1 spin", "+10 spin", "+5 level", "+15 level", "+50 level",
+	"2x speed", "double", "re-roll", "reroll", "revive", "gamepass", "vip",
+	"buy ", "purchase", "skip", "199", "999", "499", "299", "69",
+}
+
+function F.fireGuiButton(btn)
+	if not btn or not btn.Parent then
+		return false
+	end
+	local fired = false
+	if type(getconnections) == "function" then
+		for _, sigName in ipairs({ "Activated", "MouseButton1Click", "MouseButton1Down" }) do
+			local okSig, sig = pcall(function() return btn[sigName] end)
+			if okSig and sig then
+				local okC, conns = pcall(getconnections, sig)
+				if okC and type(conns) == "table" and #conns > 0 then
+					for _, conn in ipairs(conns) do
+						pcall(function() conn:Fire() end)
+						fired = true
+					end
+					if fired then
+						break
+					end
+				end
+			end
+		end
+	end
+	return fired
+end
+
+function F.collectGuiTextLower(inst)
+	local parts = {}
+	if inst:IsA("TextButton") or inst:IsA("TextLabel") then
+		if type(inst.Text) == "string" and inst.Text ~= "" then
+			parts[#parts + 1] = inst.Text:gsub("<[^>]+>", " ")
+		end
+	end
+	for _, d in ipairs(inst:GetDescendants()) do
+		if (d:IsA("TextLabel") or d:IsA("TextButton")) and d.Visible then
+			if type(d.Text) == "string" and d.Text ~= "" then
+				parts[#parts + 1] = d.Text:gsub("<[^>]+>", " ")
+			end
+		end
+	end
+	local raw = table.concat(parts, " | "):gsub("%s+", " "):match("^%s*(.-)%s*$") or ""
+	return raw, raw:lower()
+end
+
+function F.hasRobuxIndicator(inst, textLower)
+	local nLow = (inst and inst.Name or ""):lower()
+	if nLow:find("robux") or nLow:find("product") or nLow:find("pass") or nLow:find("shop") or nLow:find("buy") then
+		return true
+	end
+	if textLower and textLower ~= "" then
+		if F.strMatchesAny(textLower, ROBUX_BLOCK_WORDS) then
+			return true
+		end
+	end
+	if inst then
+		for _, d in ipairs(inst:GetDescendants()) do
+			local dn = d.Name:lower()
+			if dn:find("robux") or dn:find("devproduct") or dn:find("gamepass") then
+				if not d:IsA("GuiObject") or d.Visible then
+					return true
+				end
+			end
+		end
+	end
+	return false
+end
+
+-- 1. PLAYTIME GIFTS (Claims all unlocked milestone gifts + 1h Big Prize!)
+function F.claimGifts()
+	local ps = MS:FindFirstChild("PlaytimeScreen")
+	if not ps then
+		return 0
+	end
+	local claimed = 0
+	local fired = {}
+
+	local function tryClaimButton(b, container)
+		if not b or fired[b] or not b:IsA("GuiButton") then
+			return
+		end
+		local lock = container and container:FindFirstChild("Lock")
+		local check = container and container:FindFirstChild("Check")
+		if (lock and lock.Visible) or (check and check.Visible) then
+			return
+		end
+		local _, txtLow = F.collectGuiTextLower(b)
+		if txtLow:find("claimed") or txtLow:find("locked") or F.hasRobuxIndicator(b, txtLow) then
+			return
+		end
+		if txtLow == "" or txtLow:find("claim") or b.Name:lower():find("claim") then
+			fired[b] = true
+			if F.fireGuiButton(b) then
+				claimed = claimed + 1
+				task.wait(0.28)
+			end
+		end
+	end
+
+	-- Standard milestone grid
+	pcall(function()
+		local gifts = ps.Window.Content.Gifts
+		for _, gift in ipairs(gifts:GetChildren()) do
+			local b = gift:FindFirstChild("ClaimButton") or gift:FindFirstChild("Claim")
+			if b then
+				tryClaimButton(b, gift)
+			end
+		end
+	end)
+
+	-- Also catch the 1h Big Prize Claim button (sibling of Gifts inside PlaytimeScreen)
+	pcall(function()
+		for _, d in ipairs(ps:GetDescendants()) do
+			if d:IsA("GuiButton") and not fired[d] then
+				local dn = d.Name:lower()
+				if dn:find("claim") then
+					tryClaimButton(d, d.Parent)
+				end
+			end
+		end
+	end)
+
+	return claimed
+end
+
+-- 2. FREE WHEEL AUTO-SPINNER (Strictly checks free spins > 0 & avoids +1/+10 Robux Spin buttons!)
+function F.findWheelScreen()
+	for _, ch in ipairs(MS:GetChildren()) do
+		local nLow = ch.Name:lower()
+		if nLow:find("wheel") or nLow:find("spin") then
+			return ch
+		end
+	end
+	for _, d in ipairs(MS:GetDescendants()) do
+		if d:IsA("TextLabel") and type(d.Text) == "string" and d.Text:lower() == "chances" then
+			local p = d.Parent
+			while p and p.Parent and p.Parent ~= MS do
+				p = p.Parent
+			end
+			if p then
+				return p
+			end
+		end
+	end
+	return nil
+end
+
+function F.getFreeWheelSpins()
+	local spins = 0
+	pcall(function()
+		-- Check top-right HUD wheel icon badge first
+		local top = MS:FindFirstChild("HudScreen") and MS.HudScreen:FindFirstChild("Top")
+		if top then
+			for _, ch in ipairs(top:GetChildren()) do
+				local nLow = ch.Name:lower()
+				if nLow:find("wheel") or nLow:find("spin") then
+					local badge = ch:FindFirstChild("Badge")
+					local cnt = badge and badge:FindFirstChild("Count")
+					if cnt and cnt:IsA("TextLabel") and F.isGuiTrulyVisible(cnt) then
+						local n = tonumber((cnt.Text or ""):match("%d+"))
+						if n and n > spins then
+							spins = n
+						end
+					end
+				end
+			end
+		end
+
+		-- Also check inside WheelScreen ("2 spins" / "1 spin")
+		local ws = F.findWheelScreen()
+		if ws then
+			for _, d in ipairs(ws:GetDescendants()) do
+				if d:IsA("TextLabel") and type(d.Text) == "string" then
+					local low = d.Text:lower()
+					if not low:find("%+") and not low:find("free spin in") then
+						local n = tonumber(low:match("^(%d+)%s*spins?$"))
+						if n and n > spins then
+							spins = n
+						end
+					end
+				end
+			end
+		end
+	end)
+	return spins
+end
+
+function F.spinFreeWheelOnce()
+	local spins = F.getFreeWheelSpins()
+	if spins <= 0 then
+		return false
+	end
+	local ws = F.findWheelScreen()
+	if not ws then
+		return false
+	end
+
+	local spinBtn = nil
+	pcall(function()
+		for _, d in ipairs(ws:GetDescendants()) do
+			if d:IsA("GuiButton") then
+				local _, txtLow = F.collectGuiTextLower(d)
+				local dn = d.Name:lower()
+				local isPaid = txtLow:find("%+") or txtLow:find("10") or txtLow:find("25") or txtLow:find("199")
+					or dn:find("buy") or dn:find("plus") or dn:find("robux") or dn:find("pack")
+					or F.hasRobuxIndicator(d, txtLow)
+				if not isPaid then
+					if txtLow == "spin!" or txtLow == "spin" or (dn:find("spin") and not dn:find("close")) then
+						spinBtn = d
+						break
+					end
+				end
+			end
+		end
+	end)
+
+	if spinBtn and F.fireGuiButton(spinBtn) then
+		ST.wheelSpinsUsed = ST.wheelSpinsUsed + 1
+		F.logRoundEvent("wheel_spun", { spinsBefore = spins })
+		return true
+	end
+	return false
+end
+
+-- 3. ROBUX-SAFE GEM / DIAMOND ABILITY UPGRADER
+local GEM_STAT_KEYWORDS = {
+	"speed", "boost tank", "boost recharge", "magnet", "agility", "cooldown", "turbo", "dash",
+}
+
+function F.upgradeAbilitiesWithGems()
+	local bought = 0
+	pcall(function()
+		for _, screen in ipairs(MS:GetChildren()) do
+			local sn = screen.Name:lower()
+			if (sn:find("upgrade") or sn:find("stat") or sn:find("shop") or sn:find("store") or sn:find("ability"))
+				and not (sn:find("playtime") or sn:find("wheel") or sn:find("skin") or sn:find("robux") or sn:find("pass"))
+			then
+				for _, btn in ipairs(screen:GetDescendants()) do
+					if btn:IsA("GuiButton") then
+						local bn = btn.Name:lower()
+						local _, btnTxt = F.collectGuiTextLower(btn)
+						local par = btn.Parent
+						local _, parTxt = par and F.collectGuiTextLower(par) or "", ""
+						local combined = bn .. " " .. btnTxt .. " " .. parTxt
+
+						-- Must explicitly match a stat/ability name AND show a Gem/Diamond indicator, and NEVER Robux!
+						local matchesStat = F.strMatchesAny(combined, GEM_STAT_KEYWORDS)
+						local isGemCost = combined:find("gem") or combined:find("diamond")
+						if not isGemCost then
+							for _, d in ipairs(btn:GetDescendants()) do
+								local dn = d.Name:lower()
+								if dn:find("gem") or dn:find("diamond") then
+									isGemCost = true
+									break
+								end
+							end
+						end
+						local isRobux = F.hasRobuxIndicator(btn, btnTxt) or F.hasRobuxIndicator(par, parTxt)
+						local isMaxed = btnTxt:find("max") or btnTxt:find("owned") or btnTxt:find("equipped") or btnTxt:find("locked")
+
+						if matchesStat and isGemCost and not isRobux and not isMaxed then
+							if F.fireGuiButton(btn) then
+								bought = bought + 1
+								ST.gemUpgradesBought = ST.gemUpgradesBought + 1
+								task.wait(0.25)
+							end
+						end
+					end
+				end
+			end
+		end
+	end)
+	return bought
+end
+
+-- 4. SMART PERK CARD AUTO-PICKER (Top-Center Red Card Button -> Picks Best Growth/Speed/Mobility Perk!)
+local PERK_PRIORITY_RULES = {
+	{ score = 120, patterns = { "turbo", "boost x", "boost speed", "faster boost" } },
+	{ score = 112, patterns = { "double dash", "triple dash", "dash with", "dash charge" } },
+	{ score = 104, patterns = { "dash", "blink", "surge", "rush", "warp" } },
+	{ score = 100, patterns = { "magnet", "vacuum", "pull", "pickup range", "attract" } },
+	{ score = 96,  patterns = { "2x", "x2", "double", "grow", "size", "mass", "merge", "xp", "multiplier", "bonus" } },
+	{ score = 92,  patterns = { "speed", "agility", "fast", "turn", "swift", "nitro" } },
+	{ score = 88,  patterns = { "shield", "armor", "invinc", "bubble", "revive", "second chance" } },
+	{ score = 78,  patterns = { "cooldown", "recharge", "tank", "energy", "stamina" } },
+	{ score = 70,  patterns = { "freeze", "slow", "stun", "shock", "blast", "trail", "spike" } },
+}
+
+function F.scorePerkCard(rawText)
+	local low = (rawText or ""):lower()
+	local best = 40
+	for _, rule in ipairs(PERK_PRIORITY_RULES) do
+		if F.strMatchesAny(low, rule.patterns) then
+			if rule.score > best then
+				best = rule.score
+			end
+		end
+	end
+	-- Strong bonus for upgrading already-strong perks (e.g. Turbo II -> Turbo III, Double Dash!)
+	if low:find("upgrade") then
+		best = best + 14
+	end
+	-- Bonus for higher rarity tiers
+	if low:find("secret") then
+		best = best + 18
+	elseif low:find("exotic") or low:find("mythic") then
+		best = best + 10
+	elseif low:find("legendary") or low:find("epic") then
+		best = best + 6
+	end
+	-- Penalty for replacing Dash with weaker gimmick perks like Decoy!
+	if low:find("replaces dash") and (low:find("decoy") or low:find("fake")) then
+		best = best - 55
+	elseif low:find("decoy") or low:find("fake you") then
+		best = best - 35
+	end
+	return best
+end
+
+function F.findPerkHudButton()
+	local top = MS:FindFirstChild("HudScreen") and MS.HudScreen:FindFirstChild("Top")
+	if not top then
+		return nil, 0
+	end
+	local bestBtn, bestCount = nil, 0
+	for _, ch in ipairs(top:GetDescendants()) do
+		if ch:IsA("GuiButton") and F.isGuiTrulyVisible(ch) then
+			local nLow = ch.Name:lower()
+			local isKnownOther = nLow:find("stat") or nLow:find("playtime") or nLow:find("gift")
+				or nLow:find("wheel") or nLow:find("spin") or nLow:find("setting") or nLow:find("shop") or nLow:find("store")
+			if not isKnownOther then
+				local badge = ch:FindFirstChild("Badge")
+				local cntLbl = badge and (badge:FindFirstChild("Count") or badge:FindFirstChildWhichIsA("TextLabel"))
+				if not cntLbl then
+					for _, d in ipairs(ch:GetDescendants()) do
+						if d:IsA("TextLabel") and F.isGuiTrulyVisible(d) and (d.Text or ""):match("^%d+$") then
+							cntLbl = d
+							break
+						end
+					end
+				end
+				if cntLbl and F.isGuiTrulyVisible(cntLbl) then
+					local n = tonumber((cntLbl.Text or ""):match("%d+")) or 0
+					if n > 0 and (nLow:find("perk") or nLow:find("card") or nLow:find("abil") or nLow:find("skill") or nLow:find("power") or not bestBtn) then
+						bestBtn = ch
+						bestCount = n
+						if nLow:find("perk") or nLow:find("card") or nLow:find("abil") then
+							break
+						end
+					end
+				end
+			end
+		end
+	end
+	return bestBtn, bestCount
+end
+
+function F.findVisiblePerkCards()
+	-- Look for the 3-card chooser screen (contains a visible "Later" button OR multiple cards labeled Passive/Active/Exotic/Secret)
+	local cards = {}
+	local laterBtn = nil
+	pcall(function()
+		for _, d in ipairs(MS:GetDescendants()) do
+			if d:IsA("GuiButton") and F.isGuiTrulyVisible(d) and d.AbsoluteSize.X >= 60 and d.AbsoluteSize.Y >= 40 then
+				local raw, low = F.collectGuiTextLower(d)
+				if low == "later" or low:find("^q%s*|%s*later") or low:find("later") and d.AbsoluteSize.Y < 90 then
+					laterBtn = d
+				elseif d.AbsoluteSize.X >= 110 and d.AbsoluteSize.Y >= 140 then
+					local looksLikeCard = low:find("passive") or low:find("active") or low:find("exotic")
+						or low:find("secret") or low:find("upgrade!") or low:find("new!") or low:find("replaces ")
+					if looksLikeCard and not F.hasRobuxIndicator(d, low) then
+						cards[#cards + 1] = { btn = d, raw = raw, low = low, score = F.scorePerkCard(raw) }
+					end
+				end
+			end
+		end
+	end)
+	return cards, laterBtn
+end
+
+function F.checkAndPickBestPerk()
+	if not OPT.autoPickPerks or ST.perkPickerBusy or ST.isFleeingState then
+		return false
+	end
+	local now = os.clock()
+	if (now - ST.lastPerkCheckT) < 1.2 then
+		return false
+	end
+	ST.lastPerkCheckT = now
+
+	local cards = F.findVisiblePerkCards()
+	local openedByUs = false
+	if #cards == 0 then
+		local hudBtn, pending = F.findPerkHudButton()
+		if not hudBtn or pending <= 0 then
+			return false
+		end
+		ST.perkPickerBusy = true
+		F.fireGuiButton(hudBtn)
+		openedByUs = true
+		task.wait(0.32)
+		cards = F.findVisiblePerkCards()
+	else
+		ST.perkPickerBusy = true
+	end
+
+	if #cards > 0 then
+		table.sort(cards, function(a, b)
+			return a.score > b.score
+		end)
+		local best = cards[1]
+		local okClick = F.fireGuiButton(best.btn)
+		if okClick then
+			ST.perksPickedCount = ST.perksPickedCount + 1
+			ST.lastPerkPickedName = best.raw:sub(1, 36)
+			F.logRoundEvent("perk_picked", {
+				card = best.raw:sub(1, 64),
+				score = best.score,
+				options = #cards,
+			})
+			F.N("Perk Picked", best.raw:sub(1, 48))
+		end
+		ST.perkPickerBusy = false
+		return okClick
+	end
+
+	if openedByUs then
+		-- Nothing matched as cards; give UI a moment before checking again
+		ST.lastPerkCheckT = os.clock() + 2.5
+	end
+	ST.perkPickerBusy = false
+	return false
+end
+
+-- 5. SMART ACTIVE PERK (DASH / DOUBLE DASH) AUTO-TRIGGER
+C.dashBtnCache = { t = 0, btn = nil }
+function F.findReadyActivePerkButton()
+	local now = os.clock()
+	local btn = C.dashBtnCache.btn
+	if not (btn and btn.Parent and F.isGuiTrulyVisible(btn)) or (now - C.dashBtnCache.t) > 1.0 then
+		C.dashBtnCache.t = now
+		btn = nil
+		pcall(function()
+			local hud = MS:FindFirstChild("HudScreen") or MS
+			for _, d in ipairs(hud:GetDescendants()) do
+				if d:IsA("GuiButton") and F.isGuiTrulyVisible(d) and d.AbsoluteSize.X >= 45 and d.AbsoluteSize.Y >= 45 then
+					local dn = d.Name:lower()
+					local raw, low = F.collectGuiTextLower(d)
+					local isBoost = dn:find("boost") or low:find("boost")
+					local isPaid = F.hasRobuxIndicator(d, low) or low:find("free") or low:find("2x speed") or low:find("double")
+					local isMenu = dn:find("menu") or dn:find("store") or dn:find("skin") or dn:find("quest") or dn:find("index")
+					if not isBoost and not isPaid and not isMenu then
+						-- Bottom-right action button (x > 50% screen, y > 45% screen) named Dash/Ability/Skill/Perk
+						local vp = Cam and Cam.ViewportSize or Vector2.new(1280, 720)
+						local pos = d.AbsolutePosition
+						local inActionCorner = (pos.X > vp.X * 0.50) and (pos.Y > vp.Y * 0.45)
+						if inActionCorner and (dn:find("dash") or dn:find("abil") or dn:find("skill") or dn:find("perk") or low:find("dash") or low:find("blink") or low:find("shield") or low:find("surge")) then
+							btn = d
+							break
+						end
+					end
+				end
+			end
+		end)
+		C.dashBtnCache.btn = btn
+	end
+
+	if not btn then
+		ST.activePerkReady = false
+		ST.activePerkName = "none"
+		return nil, false
+	end
+
+	-- Check if currently on cooldown (e.g., overlay text shows a countdown number "5", "4", "3", "2", "1" or "0.8")
+	local onCooldown = false
+	local labelName = btn.Name
+	pcall(function()
+		for _, d in ipairs(btn:GetDescendants()) do
+			if d:IsA("TextLabel") and d.Visible then
+				local t = (d.Text or ""):gsub("%s+", "")
+				if t ~= "" then
+					if t:match("^%d+%.?%d*s?$") then
+						local n = tonumber(t:match("^%d+%.?%d*"))
+						-- Distinguish cooldown seconds ("5", "4", "3", "2", "1") from small charge badge if name mentions cooldown/timer
+						local dn = d.Name:lower()
+						if dn:find("cool") or dn:find("timer") or dn:find("cd") or d.AbsoluteSize.Y >= btn.AbsoluteSize.Y * 0.32 then
+							if n and n > 0 then
+								onCooldown = true
+							end
+						end
+					elseif not t:match("^%d+$") then
+						labelName = t
+					end
+				end
+			end
+		end
+	end)
+
+	ST.activePerkName = labelName
+	ST.activePerkReady = not onCooldown
+	return btn, not onCooldown
+end
+
+function F.tryUseActivePerk(me, myStableSz, activeMode, dir, targetDist, now)
+	if not OPT.autoUseActivePerk then
+		return false
+	end
+	if (now - ST.lastDashUseT) < 0.70 then
+		return false
+	end
+	local btn, ready = F.findReadyActivePerkButton()
+	if not btn or not ready then
+		return false
+	end
+	if not dir or not ST.currentHeading then
+		return false
+	end
+
+	local alignDot = ST.currentHeading.X * dir.X + ST.currentHeading.Z * dir.Z
+	local mp = me.Position
+	local myHalf = (myStableSz or me.Size.X) * 0.5 + 1.8
+	local fwdWall = F.wallClearanceLong(genv.MERGE_WORLD, mp.X, mp.Z, ST.currentHeading.X, ST.currentHeading.Z, myHalf, 120)
+
+	local shouldFire = false
+	local dashReason = nil
+
+	if activeMode == "EMERGENCY" or activeMode == "JUKE-2X" or activeMode == "PINCER-EVADE" or activeMode == "RING-EVADE" then
+		-- Escape dash when aligned with safe escape direction and clear of walls!
+		if alignDot > 0.72 and fwdWall >= 58 then
+			shouldFire = true
+			dashReason = "escape_" .. activeMode
+		end
+	elseif activeMode == "HUNT" then
+		-- Lunge-kill dash straight through enemy's head!
+		if targetDist and targetDist >= 22 and targetDist <= 145 and alignDot > 0.88 and fwdWall >= 62 then
+			shouldFire = true
+			dashReason = "hunt_lunge"
+		end
+	elseif activeMode == "DICE" or activeMode == "GIFT" then
+		-- Burst sprint toward DiceNormal or Small Gift!
+		if targetDist and targetDist >= 55 and alignDot > 0.90 and fwdWall >= 72 then
+			shouldFire = true
+			dashReason = "pickup_sprint"
+		end
+	end
+
+	if shouldFire then
+		ST.lastDashUseT = now
+		local ok = F.fireGuiButton(btn)
+		if not ok then
+			pcall(Ctl.press, "ability", true)
+			pcall(Ctl.press, "ability", false)
+			pcall(Ctl.press, "dash", true)
+			pcall(Ctl.press, "dash", false)
+		end
+		F.logRoundEvent("perk_used", { name = ST.activePerkName, reason = dashReason, dist = targetDist and F.round1(targetDist) or nil })
+		return true
+	end
+	return false
+end
+
+-- Diagnostic UI Dumper (helps verify exact button names for Wheel / Perks / Gem Upgrades if needed)
+function F.buildUiScreensDump()
+	local out = { scriptVersion = CONFIG.SCRIPT_VERSION, screens = {} }
+	pcall(function()
+		for _, ch in ipairs(MS:GetChildren()) do
+			local btns = {}
+			for _, d in ipairs(ch:GetDescendants()) do
+				if d:IsA("GuiButton") and #btns < 25 then
+					local raw = F.collectGuiTextLower(d)
+					btns[#btns + 1] = {
+						name = d.Name,
+						parent = d.Parent and d.Parent.Name or "",
+						vis = F.isGuiTrulyVisible(d),
+						text = raw:sub(1, 50),
+					}
+				end
+			end
+			out.screens[#out.screens + 1] = { name = ch.Name, class = ch.ClassName, buttons = btns }
+		end
+	end)
+	return out
 end
 
 
@@ -4302,7 +4974,9 @@ function F.scanTargets(me, myStableSz, radius, safe, threatSnakes, threatHeads, 
 	end
 
 	-- =========================================================
-	-- PRIORITY #1: FREE WHITE DICE (DiceNormal) — Full Arena Range!
+	-- PRIORITY #1: FREE WHITE DICE (DiceNormal) + SMART KILL-BEFORE-DICE MULTIPLIER COMBO!
+	-- If a huge edible prey snake (>= 20% of our value) is right in front of us (< 85 studs)
+	-- AND no other snake can steal the Dice first, finish the kill first so the Dice multiplies the bonus mass!
 	-- =========================================================
 	if OPT.targetDice and #diceList > 0 then
 		local bestDice, bestDiceD = nil, 1e9
@@ -4318,6 +4992,88 @@ function F.scanTargets(me, myStableSz, radius, safe, threatSnakes, threatHeads, 
 			end
 		end
 		if bestDice then
+			if OPT.killBeforeDice and OPT.huntSnakes and preySnakes and bestDiceD > 26 then
+				local diceKey = bestDice.root or bestDice.part
+				local comboStart = C.diceKillStartedAt[diceKey]
+				if not comboStart or (now - comboStart) < 2.8 then
+					-- Check if ANY other snake is close enough to steal this Dice before we finish a quick kill
+					local diceContested = false
+					for _, th in ipairs(threatHeads) do
+						local td = math.sqrt((th.x - bestDice.x) ^ 2 + (th.z - bestDice.z) ^ 2)
+						if td < bestDiceD + 85 then
+							diceContested = true
+							break
+						end
+					end
+
+					if not diceContested then
+						local bestComboPrey, bestComboScore = nil, -1
+						for _, sn in ipairs(preySnakes) do
+							if sn.fullPrey then
+								local headSeg = nil
+								for _, seg in ipairs(sn.segs) do
+									if seg.part == sn.head then headSeg = seg; break end
+								end
+								if headSeg then
+									local dToDice = math.sqrt((headSeg.x - bestDice.x) ^ 2 + (headSeg.z - bestDice.z) ^ 2)
+									local dToMe = math.sqrt((headSeg.x - mpX) ^ 2 + (headSeg.z - mpZ) ^ 2)
+									-- Is this a high-value kill worth multiplying with the Dice?
+									local bigYield = false
+									if myExact and sn.headExact then
+										bigYield = (sn.headExact >= myExact * 0.18) or (sn.rivalRank == 2 and sn.headExact >= myExact * 0.08)
+									else
+										bigYield = (sn.headSize >= mySize * 0.78)
+									end
+									-- Check if some *other* rival is contesting the Dice
+									if not bigYield and dToDice < bestDiceD + 65 then
+										diceContested = true
+										break
+									end
+									if bigYield and dToMe <= 85 and (dToDice <= bestDiceD + 100 or dToMe <= 52) then
+										local banUntil = C.unreachableTargets[headSeg.part] or C.unreachableTargets[sn.model]
+										if not (banUntil and now < banUntil) then
+											local aimX, aimZ = F.computeInterceptXZ(w, mpX, mpZ, myHalf, headSeg.x, headSeg.z, headSeg.vx, headSeg.vz, dToMe)
+											local unsafe = safe and #threatHeads > 0 and F.pointInThreatZone(aimX, aimZ, myHalf, 8, threatSnakes, threatHeads)
+											if not unsafe and not (w and F.isSegmentBlockedByWall(w, mpX, mpZ, aimX, aimZ, myHalf, myHalf * 0.5)) then
+												local sc = (sn.headExact or (2 ^ headSeg.sz)) / (dToMe + 12)
+												if sc > bestComboScore then
+													bestComboScore = sc
+													bestComboPrey = {
+														part = headSeg.part,
+														root = sn.model,
+														aimX = aimX,
+														aimZ = aimZ,
+														d = dToMe,
+														sz = headSeg.sz,
+														exact = sn.headExact,
+														rank = sn.rivalRank or 2,
+													}
+												end
+											end
+										end
+									end
+								end
+							end
+						end
+
+						if bestComboPrey and not diceContested then
+							if not comboStart then
+								C.diceKillStartedAt[diceKey] = now
+							end
+							ST.currentTarget = bestComboPrey.part
+							ST.currentTargetRoot = bestComboPrey.root
+							ST.currentTargetIsSnake = true
+							ST.currentTargetKind = "snake_head"
+							ST.currentTargetLabel = "KillBeforeDice"
+							ST.currentTargetRivalRank = bestComboPrey.rank
+							local vStr = bestComboPrey.exact and F.formatShort(bestComboPrey.exact) or ("sz " .. ("%.1f"):format(bestComboPrey.sz))
+							local lbl = ("%s KILL->DICE: %s (d=%d, dice=%d)"):format(stratTag, vStr, math.floor(bestComboPrey.d), math.floor(bestDiceD))
+							return bestComboPrey.part, Vector3.new(bestComboPrey.aimX, mpY, bestComboPrey.aimZ), true, true, lbl
+						end
+					end
+				end
+			end
+
 			ST.currentTarget = bestDice.part
 			ST.currentTargetRoot = bestDice.root
 			ST.currentTargetIsSnake = false
@@ -4430,10 +5186,35 @@ function F.scanTargets(me, myStableSz, radius, safe, threatSnakes, threatHeads, 
 			return lootCube, Vector3.new(lcp.X, mpY, lcp.Z), true, false, lbl
 		end
 
-		-- Target top leaderboard rivals beneath us (#2, #3, #4, #5...) across the ENTIRE arena!
+		-- Target top leaderboard rivals beneath us (#2 -> #3 -> #4) strictly weighted by REAL VALUE!
+		-- Find the strongest live edible rival first so we NEVER detour for a tiny 4K snake when #2 (524K) is alive!
+		local maxLiveRivalExact = 0
+		local maxLiveRivalSz = 0
+		for _, sn in ipairs(preySnakes) do
+			if sn.fullPrey then
+				local banCheck = C.unreachableTargets[sn.head] or C.unreachableTargets[sn.model]
+				if not (banCheck and now < banCheck) then
+					if sn.headExact and sn.headExact > maxLiveRivalExact then
+						maxLiveRivalExact = sn.headExact
+					end
+					if sn.headSize > maxLiveRivalSz then
+						maxLiveRivalSz = sn.headSize
+					end
+				end
+			end
+		end
+
 		local bestRival, bestRivalScore = nil, -1e18
 		for _, sn in ipairs(preySnakes) do
 			if sn.fullPrey and sn.rivalRank and sn.rivalRank <= 6 then
+				-- Strictly skip worthless tiny ants (< 10% of the biggest live rival's value) when real contenders exist!
+				if maxLiveRivalExact > 0 and sn.headExact and sn.headExact < maxLiveRivalExact * 0.10 then
+					continue
+				end
+				if maxLiveRivalExact > 0 and (not sn.headExact) and sn.headSize < maxLiveRivalSz * 0.72 then
+					continue
+				end
+
 				local headSeg = nil
 				for _, seg in ipairs(sn.segs) do
 					if seg.part == sn.head then
@@ -4446,28 +5227,35 @@ function F.scanTargets(me, myStableSz, radius, safe, threatSnakes, threatHeads, 
 					if not (banUntil and now < banUntil) then
 						local dx, dz = headSeg.x - mpX, headSeg.z - mpZ
 						local d = math.sqrt(dx * dx + dz * dz)
-						if d < 2200 then
+						if d < 2400 then
 							local aimX, aimZ = F.computeInterceptXZ(w, mpX, mpZ, myHalf, headSeg.x, headSeg.z, headSeg.vx, headSeg.vz, d)
 							local unsafe = safe and #threatHeads > 0 and F.pointInThreatZone(aimX, aimZ, myHalf, 8, threatSnakes, threatHeads)
 							if not unsafe then
-								local rankWeight
+								local rankMult
 								if sn.rivalRank == 2 then
-									rankWeight = 16.0
+									rankMult = 6.0
 								elseif sn.rivalRank == 3 then
-									rankWeight = 9.5
+									rankMult = 3.2
 								elseif sn.rivalRank == 4 then
-									rankWeight = 5.5
+									rankMult = 1.8
 								else
-									rankWeight = 2.5
+									rankMult = 1.0
+								end
+								-- Value weight dominates distance so #2 (524K) at 600 studs ALWAYS beats #5 (4K) at 30 studs!
+								local valFactor
+								if maxLiveRivalExact > 0 and sn.headExact then
+									valFactor = (sn.headExact / maxLiveRivalExact) ^ 0.90
+								else
+									valFactor = 2 ^ math.clamp((headSeg.sz - maxLiveRivalSz) * 1.4, -12, 0)
 								end
 								local ux = d > 0.01 and (dx / d) or 0
 								local uz = d > 0.01 and (dz / d) or 0
 								local receding = (headSeg.vx * ux) + (headSeg.vz * uz)
-								local chasePen = (d > 140 and receding > 25) and (receding * 1.4) or 0
-								local sc = (rankWeight * 1000) / (d + chasePen + 35)
-								-- Strong commit hysteresis on active rival chase so we finish cutting #2!
+								local chasePen = (d > 160 and receding > 25) and (receding * 1.2) or 0
+								local sc = (valFactor * rankMult * 10000) / (d + chasePen + 180)
+								-- Commit hysteresis only on genuinely worthy rivals!
 								if headSeg.part == ST.currentTarget then
-									sc = sc * (d < 120 and 2.1 or 1.45)
+									sc = sc * (d < 120 and 1.85 or 1.35)
 								end
 								if sc > bestRivalScore then
 									bestRivalScore = sc
@@ -5543,6 +6331,9 @@ function F.stepSteer()
 		if dir then
 			ST.steerLock = true
 			Ctl.force(dir)
+			if OPT.godFarm or OPT.godOn then
+				F.tryUseActivePerk(me, myStableSz, activeMode, dir, activeTargetDist, now)
+			end
 		elseif ST.steerLock then
 			ST.steerLock = false
 			Ctl.force(nil)
@@ -5676,6 +6467,31 @@ m3:CreateToggle({
 		OPT.targetDice = on
 		C.pickupCache.t = 0
 		C.targetCache.t = 0
+	end,
+})
+m3:CreateToggle({
+	Name = "Smart Kill-Before-Dice (finish close big kill before 2x Dice)",
+	Default = true,
+	Callback = function(on)
+		OPT.killBeforeDice = on
+		C.targetCache.t = 0
+		F.logUserAction("toggle_kill_before_dice", { enabled = on })
+	end,
+})
+m3:CreateToggle({
+	Name = "Auto-Pick Best Perk Cards (Turbo / Double Dash / Magnet)",
+	Default = true,
+	Callback = function(on)
+		OPT.autoPickPerks = on
+		F.logUserAction("toggle_auto_pick_perks", { enabled = on })
+	end,
+})
+m3:CreateToggle({
+	Name = "Auto-Use Active Perk (Smart Dash for kills, Dice & escapes)",
+	Default = true,
+	Callback = function(on)
+		OPT.autoUseActivePerk = on
+		F.logUserAction("toggle_auto_use_perk", { enabled = on })
 	end,
 })
 m3:CreateToggle({
@@ -5904,7 +6720,7 @@ end
 
 do
 local Up = ST.Window:CreateTab({ Name = "Upgrades", Icon = "gem" })
-local u1 = Up:CreateSection("Points")
+local u1 = Up:CreateSection("Points & Gem Upgrades")
 local names = { "Speed", "Boost Tank", "Boost Recharge", "Magnet", "Agility", "Cooldown" }
 local pick = { true, true, true, true, true, true }
 
@@ -5915,11 +6731,13 @@ function F.points()
 	return ok and n or 0
 end
 
-local lblPts = u1:CreateLabel("Points: ?")
+local lblPts = u1:CreateLabel("Points: ? | Perks: 0")
 task.spawn(function()
 	while ST.alive and task.wait(1) do
 		pcall(function()
-			lblPts:SetText("Points: " .. F.points())
+			lblPts:SetText(("Points: %d | Perks: %d (%s) | GemUpg: %d"):format(
+				F.points(), ST.perksPickedCount, ST.activePerkName, ST.gemUpgradesBought
+			))
 		end)
 	end
 end)
@@ -5939,43 +6757,144 @@ function F.spend()
 		if pick[i] and F.points() > 0 then
 			pcall(Ctl.press, "stat" .. i, true)
 			pcall(Ctl.press, "stat" .. i, false)
-			task.wait(0.25)
+			task.wait(0.20)
 		end
 	end
 end
 
-F.loop(u1, "Auto spend points", 1.5, F.spend)
+u1:CreateToggle({
+	Name = "Auto spend stat points (ON by default)",
+	Default = true,
+	Callback = function(on)
+		OPT.autoSpendPoints = on
+	end,
+})
+u1:CreateToggle({
+	Name = "Auto upgrade abilities with Gems/Diamonds (Robux-safe)",
+	Default = true,
+	Callback = function(on)
+		OPT.autoGemUpgrades = on
+	end,
+})
 u1:CreateButton({ Name = "Spend points now", Callback = F.spend })
+u1:CreateButton({
+	Name = "Upgrade abilities with Gems now",
+	Callback = function()
+		local n = F.upgradeAbilitiesWithGems()
+		F.N("Gem Upgrades", n > 0 and ("Upgraded " .. n .. " abilities") or "No affordable Gem upgrades found")
+	end,
+})
+u1:CreateButton({
+	Name = "Pick Best Perk Card Now",
+	Callback = function()
+		ST.lastPerkCheckT = 0
+		if not F.checkAndPickBestPerk() then
+			F.N("Perks", "No pending perk cards found right now")
+		end
+	end,
+})
+
+-- Always-on background loops (controlled cleanly by OPT.* flags, independent of UI Default callback quirk!)
+task.spawn(function()
+	while ST.alive do
+		if OPT.autoSpendPoints and F.points() > 0 then
+			pcall(F.spend)
+			task.wait(0.45)
+		else
+			task.wait(1.5)
+		end
+	end
+end)
+
+task.spawn(function()
+	task.wait(4)
+	while ST.alive do
+		if OPT.autoGemUpgrades then
+			pcall(F.upgradeAbilitiesWithGems)
+		end
+		task.wait(12)
+	end
+end)
+
+task.spawn(function()
+	task.wait(2.5)
+	while ST.alive do
+		if OPT.autoPickPerks then
+			pcall(F.checkAndPickBestPerk)
+		end
+		task.wait(1.5)
+	end
+end)
 
 end
 
 do
 local Rew = ST.Window:CreateTab({ Name = "Rewards", Icon = "gift" })
-local r1 = Rew:CreateSection("Playtime")
+local r1 = Rew:CreateSection("Playtime Gifts & Free Wheel")
 
-function F.claimGifts()
-	local g = MS:FindFirstChild("PlaytimeScreen")
-	g = g and g.Window.Content.Gifts
-	if not g then
-		return
+local lblRew = r1:CreateLabel("Free Wheel Spins: ?")
+task.spawn(function()
+	while ST.alive and task.wait(2) do
+		pcall(function()
+			lblRew:SetText(("Free Wheel Spins: %d | Spun: %d"):format(F.getFreeWheelSpins(), ST.wheelSpinsUsed))
+		end)
 	end
-	for _, gift in ipairs(g:GetChildren()) do
-		local b = gift:FindFirstChild("ClaimButton")
-		local lock = gift:FindFirstChild("Lock")
-		local check = gift:FindFirstChild("Check")
-		if b and not (lock and lock.Visible) and not (check and check.Visible) then
-			for _, c in ipairs(getconnections(b.Activated)) do
-				pcall(function()
-					c:Fire()
-				end)
-			end
-			task.wait(0.3)
+end)
+
+r1:CreateToggle({
+	Name = "Auto claim playtime gifts + 1h Big Prize (ON by default)",
+	Default = true,
+	Callback = function(on)
+		OPT.autoPlaytimeGifts = on
+	end,
+})
+r1:CreateToggle({
+	Name = "Auto spin FREE Wheel spins (ON by default, Robux-safe)",
+	Default = true,
+	Callback = function(on)
+		OPT.autoSpinWheel = on
+	end,
+})
+r1:CreateButton({
+	Name = "Claim playtime gifts now",
+	Callback = function()
+		local n = F.claimGifts()
+		F.N("Playtime Gifts", n > 0 and ("Claimed " .. n .. " gifts") or "No unclaimed playtime gifts ready")
+	end,
+})
+r1:CreateButton({
+	Name = "Spin FREE wheel now",
+	Callback = function()
+		if F.spinFreeWheelOnce() then
+			F.N("Wheel", "Spun free wheel!")
+		else
+			F.N("Wheel", "No free spins available right now")
+		end
+	end,
+})
+
+-- Always-on background loops for Playtime Gifts & Free Wheel
+task.spawn(function()
+	task.wait(3)
+	while ST.alive do
+		if OPT.autoPlaytimeGifts then
+			pcall(F.claimGifts)
+		end
+		task.wait(15)
+	end
+end)
+
+task.spawn(function()
+	task.wait(5)
+	while ST.alive do
+		if OPT.autoSpinWheel and F.getFreeWheelSpins() > 0 then
+			pcall(F.spinFreeWheelOnce)
+			task.wait(5.5)
+		else
+			task.wait(8)
 		end
 	end
-end
-
-F.loop(r1, "Auto claim playtime gifts", 20, F.claimGifts)
-r1:CreateButton({ Name = "Claim playtime gifts now", Callback = F.claimGifts })
+end)
 
 end
 
@@ -6256,6 +7175,21 @@ logSec:CreateButton({
 			F.N("Telemetry", ("Copied %d rounds (%d chars)"):format(#store.rounds, #jsonStr))
 		else
 			F.N("Telemetry", "Clipboard unavailable — grab " .. CONFIG.LOG_FILE)
+		end
+	end,
+})
+
+logSec:CreateButton({
+	Name = "Copy UI Screens Dump (Wheel / Perks / Gem Upgrades)",
+	Callback = function()
+		local dump = F.buildUiScreensDump()
+		local okEnc, jsonStr = pcall(function() return HttpService:JSONEncode(dump) end)
+		local copyFn = setclipboard or toclipboard
+		if okEnc and copyFn then
+			pcall(copyFn, jsonStr)
+			F.N("UI Dump", ("Copied %d screens (%d chars)"):format(#dump.screens, #jsonStr))
+		else
+			F.N("UI Dump", ("Found %d screens"):format(#dump.screens))
 		end
 	end,
 })
