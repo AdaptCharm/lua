@@ -1,4 +1,4 @@
--- Merge.io — Standalone Merged Script (v22.0 — Zero-False-Positive Emergency Bailout + Dash-Decay Physics + Real Neck Distance + Shockwave Range Fix)
+-- Merge.io — Standalone Merged Script (v23.0 — Poison-Proof Size/Value Validator + Full-Map Rival Hunt for #1/#2/#3 + Defensive Bubble Fix)
 -- Replaces Skyline Network Loader + Loader Core + Merge.io.lua
 -- Load via: loadstring(game:HttpGet("https://raw.githubusercontent.com/AdaptCharm/lua/main/Merge.io.lua?t=" .. os.time()))()
 
@@ -6,7 +6,7 @@ local CONFIG = {
 	GAME_ID = 10780713236, -- Merge.io Universe/GameId
 	ENFORCE_GAME_ID = true,
 	UI_LIB_URL = "https://gitlab.com/skyline-network-team/skyline-network/-/raw/main/Skyline%20Network/Skyline%20Network%20UI.luau?ref_type=heads",
-	SCRIPT_VERSION = "22.0",
+	SCRIPT_VERSION = "23.0",
 	LOG_FOLDER = "MergeIO_Logs",
 	LOG_FILE = "MergeIO_Logs/rounds.json",
 	LIVE_LOG_FILE = "MergeIO_Logs/live_round.json",
@@ -281,12 +281,71 @@ function F.formatShort(n)
 	return tostring(math.floor(n + 0.5))
 end
 
+-- Merge.io exact physical size-to-value law: Size.X(2^k) = min(28.80, 3.32 + 0.28 * k)
+-- Verified to 2 decimal places: 3.60=2, 6.12=1K, 10.88=134.2M, 11.16=268.4M, 11.72=1.1B, 12.00=2.1B, 28.80=2.5Oc (cap!)
+function F.sizeToValue(sz)
+	if type(sz) ~= "number" or sz < 3.45 or sz >= 28.2 then
+		return nil
+	end
+	local k = math.floor((sz - 3.32) / 0.28 + 0.5)
+	if k < 1 then
+		k = 1
+	elseif k > 90 then
+		k = 90
+	end
+	return 2 ^ k
+end
+
+-- Rejects stale pooled SurfaceGui/BillboardGui labels (e.g. a recycled MeshPart claiming 19.8Oc or 40.6No on a 1.1B or 128 cube!)
+function F.isValueConsistentWithSize(val, sz)
+	if type(val) ~= "number" or val <= 0 or val ~= val then
+		return false
+	end
+	if type(sz) ~= "number" or sz < 3.45 then
+		-- Newly spawning cubes (sz < 3.45) cannot legitimately be Oc/No/Dc/Ud giants
+		return val < 1e24
+	end
+	if sz >= 28.2 then
+		-- Physically capped mega-cubes (>= 28.2 studs) must be at least 1Sp (2^80+); below that is stale low-tier text
+		return val >= 1e24
+	end
+	local phys = F.sizeToValue(sz)
+	if not phys then
+		return true
+	end
+	-- Allow generous +/- 5 tiers (32x) for transient merge-pop animation, while blocking 10^15x pooled giant ghosts!
+	return (val >= phys / 32) and (val <= phys * 32)
+end
+
+-- Verifies a TextLabel AND its ancestor SurfaceGui/BillboardGui are genuinely enabled & visible (ignores disabled pooled GUIs!)
+function F.isLabelActiveOnPart(desc)
+	if not desc or not desc.Parent or not desc.Visible then
+		return false
+	end
+	local cur = desc.Parent
+	local depth = 0
+	while cur and depth < 8 do
+		depth = depth + 1
+		if cur:IsA("SurfaceGui") or cur:IsA("BillboardGui") then
+			return cur.Enabled ~= false
+		elseif cur:IsA("GuiObject") then
+			if not cur.Visible then
+				return false
+			end
+		elseif cur:IsA("BasePart") or cur:IsA("Model") then
+			return true
+		end
+		cur = cur.Parent
+	end
+	return true
+end
+
 function F.findNumericLabel(container)
 	if not container then
 		return nil, nil, nil
 	end
 	for _, desc in ipairs(container:GetDescendants()) do
-		if desc:IsA("TextLabel") then
+		if desc:IsA("TextLabel") and F.isLabelActiveOnPart(desc) then
 			local txt = desc.Text
 			if txt and txt ~= "" then
 				local parsed = F.parseValueText(txt)
@@ -325,36 +384,46 @@ function F.readValueFromAttributes(inst)
 end
 
 function F.readExactCubeValue(part, checkModelFallback)
-	local sx = part.Size.X
 	local now = os.clock()
+	local rawSx = part.Size.X
+	local stableSx = F.getStableSizeX(part, now)
+	local refSx = (stableSx >= 3.45) and stableSx or rawSx
+
 	local cached = C.valCache[part]
 	if cached then
-		if cached.lbl and cached.lbl.Parent then
+		if cached.lbl and F.isLabelActiveOnPart(cached.lbl) then
 			local txt = cached.lbl.Text
 			if txt ~= cached.lastTxt then
 				cached.lastTxt = txt
-				cached.val = F.parseValueText(txt)
+				local pv = F.parseValueText(txt)
+				cached.val = (pv and F.isValueConsistentWithSize(pv, refSx)) and pv or nil
 				cached.checkedAt = now
 			end
-			if cached.val then
+			if cached.val and F.isValueConsistentWithSize(cached.val, refSx) then
 				return cached.val
 			end
 		else
-			-- Force periodic re-check (0.45s) on capped mega-snakes (Size.X >= 25) or snake heads so Dice doubles NEVER stay stale!
-			local ttl = (checkModelFallback or sx >= 24) and 0.45 or 2.5
-			if math.abs(cached.sx - sx) < 0.02 and (now - (cached.checkedAt or 0)) < ttl then
-				return cached.val
+			local ttl = (checkModelFallback or refSx >= 24) and 0.45 or 1.8
+			if math.abs(cached.sx - refSx) < 0.05 and (now - (cached.checkedAt or 0)) < ttl then
+				if not cached.val or F.isValueConsistentWithSize(cached.val, refSx) then
+					return cached.val
+				end
 			end
 		end
 	end
 
 	local lbl, lastTxt, val = F.findNumericLabel(part)
+	if val and not F.isValueConsistentWithSize(val, refSx) then
+		lbl, lastTxt, val = nil, nil, nil
+	end
 
+	-- Model fallback ONLY inspects enabled BillboardGuis (floating head nametag/score) — NEVER tail SurfaceGuis!
 	if not val and checkModelFallback and part.Parent and part.Parent.Name == "Snake" then
 		for _, ch in ipairs(part.Parent:GetDescendants()) do
-			if ch:IsA("BillboardGui") or ch:IsA("SurfaceGui") then
-				lbl, lastTxt, val = F.findNumericLabel(ch)
-				if val then
+			if ch:IsA("BillboardGui") and ch.Enabled ~= false then
+				local bLbl, bTxt, bVal = F.findNumericLabel(ch)
+				if bVal and F.isValueConsistentWithSize(bVal, refSx) then
+					lbl, lastTxt, val = bLbl, bTxt, bVal
 					break
 				end
 			end
@@ -362,7 +431,10 @@ function F.readExactCubeValue(part, checkModelFallback)
 	end
 
 	if not val then
-		val = F.readValueFromAttributes(part)
+		local av = F.readValueFromAttributes(part)
+		if av and F.isValueConsistentWithSize(av, refSx) then
+			val = av
+		end
 	end
 
 	if not val then
@@ -371,16 +443,15 @@ function F.readExactCubeValue(part, checkModelFallback)
 				local v = ch.Value
 				local ln = ch.Name:lower()
 				if v and v > 0 then
-					if (ln:find("tier") or ln:find("exp") or ln:find("pow")) and v <= 90 then
-						val = 2 ^ v
-					else
-						val = v
+					local cand = ((ln:find("tier") or ln:find("exp") or ln:find("pow")) and v <= 90) and (2 ^ v) or v
+					if F.isValueConsistentWithSize(cand, refSx) then
+						val = cand
+						break
 					end
-					break
 				end
 			elseif ch:IsA("StringValue") then
 				local p = F.parseValueText(ch.Value)
-				if p then
+				if p and F.isValueConsistentWithSize(p, refSx) then
 					val = p
 					break
 				end
@@ -388,20 +459,33 @@ function F.readExactCubeValue(part, checkModelFallback)
 		end
 	end
 
-	C.valCache[part] = { sx = sx, val = val, lbl = lbl, lastTxt = lastTxt, checkedAt = now }
+	-- Exact physical fallback for all non-capped cubes (Size.X < 28.2) using Merge.io's exact 3.32 + 0.28*k formula!
+	if not val and refSx >= 3.45 and refSx < 28.2 then
+		val = F.sizeToValue(refSx)
+	end
+
+	C.valCache[part] = { sx = refSx, val = val, lbl = lbl, lastTxt = lastTxt, checkedAt = now }
 	return val
 end
 
--- Always returns our own exact numeric value (cube label -> HUD "Top Cubes!" fallback so Dice rolls NEVER return nil!)
+-- Always returns our true validated numeric value (authoritative HUD "Top Cubes!" -> validated cube label -> exact physical size!)
 function F.getMyExactValue(me)
+	local now = os.clock()
+	local myStableSz = me and F.getStableSizeX(me, now) or 0
+	local hudVal = C.hudLeaderboardCache and C.hudLeaderboardCache.myValue or nil
+	if hudVal and (myStableSz >= 28.2 or myStableSz < 3.45 or F.isValueConsistentWithSize(hudVal, myStableSz)) then
+		ST.lastKnownMyExact = hudVal
+		return hudVal
+	end
 	local v = me and F.readExactCubeValue(me, true) or nil
-	if v then
+	if v and (myStableSz >= 28.2 or myStableSz < 3.45 or F.isValueConsistentWithSize(v, myStableSz)) then
 		ST.lastKnownMyExact = v
 		return v
 	end
-	if C.hudLeaderboardCache and C.hudLeaderboardCache.myValue then
-		ST.lastKnownMyExact = C.hudLeaderboardCache.myValue
-		return C.hudLeaderboardCache.myValue
+	if myStableSz >= 3.45 and myStableSz < 28.2 then
+		local pv = F.sizeToValue(myStableSz)
+		ST.lastKnownMyExact = pv
+		return pv
 	end
 	return ST.lastKnownMyExact
 end
@@ -1705,7 +1789,7 @@ function F.readHudLeaderboard()
 		local valRows = {}
 
 		for _, desc in ipairs(boardRoot:GetDescendants()) do
-			if desc:IsA("TextLabel") and desc.Visible and desc ~= titleLbl then
+			if desc:IsA("TextLabel") and desc.Visible and F.isGuiTrulyVisible(desc) and desc ~= titleLbl then
 				local txt = desc.Text
 				if type(txt) == "string" and txt ~= "" then
 					local clean = txt:gsub("<[^>]+>", ""):match("^%s*(.-)%s*$")
@@ -1735,8 +1819,8 @@ function F.readHudLeaderboard()
 		end
 
 		for rankIdx, r in ipairs(uniqueRows) do
-			-- Match closest value label on the same Y row (within 14px)
-			local bestVal, bestValTxt, bestDY = nil, nil, 15
+			-- Match closest value label on the same Y row (within 22px across mobile/desktop resolutions)
+			local bestVal, bestValTxt, bestDY = nil, nil, 22
 			for _, vr in ipairs(valRows) do
 				local dy = math.abs(vr.y - r.y)
 				if dy < bestDY then
@@ -1803,7 +1887,7 @@ function F.updateLeaderboardStrategy(me, myStableSz, threatHeads, preySnakes)
 					local hudEnt = hudByName[ownerName:lower()]
 					if hudEnt then
 						sn.hudMatchedRank = hudEnt.rank
-						if hudEnt.val and (not sn.headExact or hudEnt.val > sn.headExact) then
+						if hudEnt.val and (sn.headSize >= 28.2 or F.isValueConsistentWithSize(hudEnt.val, sn.headSize)) then
 							sn.headExact = hudEnt.val
 						end
 					end
@@ -2874,8 +2958,17 @@ function F.tryUseActivePerk(me, myStableSz, activeMode, dir, targetDist, now)
 	local dashReason = nil
 	local pNameLow = (ST.activePerkName or ""):lower()
 	local isAoEPerk = pNameLow:find("shockwave") or pNameLow:find("nova") or pNameLow:find("blast") or pNameLow:find("pulse") or pNameLow:find("freeze") or pNameLow:find("stun")
+	local isDefensePerk = pNameLow:find("bubble") or pNameLow:find("shield") or pNameLow:find("invinc") or pNameLow:find("untouch") or pNameLow:find("armor")
 
-	if isAoEPerk then
+	if isDefensePerk then
+		-- Defensive shields (like Bubble: 2s untouchable) ONLY fire when a real lethal threat is closing nearby!
+		if (activeMode == "EMERGENCY" or activeMode == "JUKE-2X" or activeMode == "PINCER-EVADE" or activeMode == "RING-EVADE") then
+			if ST.lastRealNeckGap <= 65 then
+				shouldFire = true
+				dashReason = "defense_shield_escape"
+			end
+		end
+	elseif isAoEPerk then
 		-- Close-range AoE perks (like Shockwave) should ONLY fire when an enemy is right next to us!
 		if (activeMode == "EMERGENCY" or activeMode == "JUKE-2X" or activeMode == "PINCER-EVADE" or activeMode == "RING-EVADE") then
 			if ST.lastRealNeckGap <= 55 then
@@ -3243,7 +3336,7 @@ function F.resetLiveTelemetryFile(me)
 		return
 	end
 	local now = os.clock()
-	local ex = me and F.readExactCubeValue(me, true) or nil
+	local ex = me and F.getMyExactValue(me) or nil
 	local hdr = {
 		kind = "round_start",
 		scriptVersion = CONFIG.SCRIPT_VERSION,
@@ -3343,7 +3436,8 @@ end
 
 function F.beginNewRound(me)
 	local now = os.clock()
-	local ex = F.readExactCubeValue(me, true)
+	ST.lastKnownMyExact = nil
+	local ex = F.getMyExactValue(me)
 	local stSz = F.getStableSizeX(me, now)
 	ST.activeRound = {
 		startedClock = now,
@@ -3488,7 +3582,7 @@ function F.recordRoundTick(me, myStableSz, modeName, wantBoost, escDir, target, 
 	ST.activeRound.lastStepClock = now
 
 	local rawSx = me.Size.X
-	local ex = F.readExactCubeValue(me, true)
+	local ex = F.getMyExactValue(me)
 	ST.activeRound.endSizeX = myStableSz
 	if rawSx > ST.activeRound.peakSizeX then
 		ST.activeRound.peakSizeX = rawSx
@@ -4192,7 +4286,7 @@ function F.analyzeSnakes(me, myStableSz)
 						isThreat = false,
 					}
 					segs[#segs + 1] = entry
-					if pStableSz > headSize then
+					if pStableSz > headSize + 0.05 or (math.abs(pStableSz - headSize) <= 0.05 and entry.exact and (not headEntry or not headEntry.exact or entry.exact > headEntry.exact)) then
 						headSize = pStableSz
 						headEntry = entry
 					end
@@ -4228,7 +4322,10 @@ function F.analyzeSnakes(me, myStableSz)
 				for _, seg in ipairs(segs) do
 					local isHead = (seg == headEntry)
 					local rawIsThreat
-					if myExact and seg.exact then
+					if mySize < 28.2 and seg.sz < 28.2 then
+						-- Below the 28.8 physical cap, Size.X is 1-to-1 exact (0.28 studs/tier); never let a smaller snake become a fake threat!
+						rawIsThreat = seg.sz >= threatSizeFloor
+					elseif myExact and seg.exact then
 						rawIsThreat = seg.exact >= myExact
 					else
 						rawIsThreat = seg.sz >= threatSizeFloor
@@ -4357,7 +4454,9 @@ function F.analyzeSnakes(me, myStableSz)
 				-- Only classify as prey if NOT latched as threat and strictly smaller than our STABLE size
 				local snakeIsPrey = false
 				if not headEntry.isThreat and not latchedAsThreat then
-					if myExact and headEntry.exact then
+					if mySize < 28.2 and headSize < 28.2 then
+						snakeIsPrey = headSize < preySizeCeiling
+					elseif myExact and headEntry.exact then
 						snakeIsPrey = headEntry.exact < myExact
 					else
 						snakeIsPrey = headSize < preySizeCeiling
@@ -5195,19 +5294,26 @@ function F.scanTargets(me, myStableSz, radius, safe, threatSnakes, threatHeads, 
 		end
 	end
 
-	-- Determine whether random floor cubes are now worthless (Mega-Scale >= 1Q / size >= 14 / #1 KING)
+	-- Determine whether tiny floor cubes are now worthless (once >= 1M / size >= 9.0 / #1 KING)
 	local megaLateGame = OPT.smartSkipWeakCubes and (
 		isKingMode
-		or (myExact and myExact >= 1e15)
-		or (mySize >= 14.0)
+		or (myExact and myExact >= 1e6)
+		or (mySize >= 9.0)
 	)
 
 	-- =========================================================
-	-- KING MODE (#1 ON LEADERBOARD): HUNT #2 -> #3 -> #4 RIVALS FULL-MAP!
-	-- (Immediately switches back to Climber Mode if anyone overtakes us!)
+	-- FULL-MAP RIVAL HUNTING: WORKS FOR BOTH #1 KING AND #2/#3/#4 CONTENDERS!
+	-- (#1 hunts #2/#3/#4; #2 hunts #3/#4/#5 while staying strictly clear of #1's threat zone!)
 	-- =========================================================
-	if isKingMode and OPT.huntSnakes and preySnakes then
-		-- Only scoop genuinely massive kill-loot cubes (>= myExact/32 or >= 84% of our head size) right beside us!
+	local rivalHuntEnabled = OPT.smartLeaderboardStrategy and OPT.huntSnakes and preySnakes and (
+		isKingMode
+		or (myRank and myRank <= 4)
+		or (myExact and myExact >= 1e6)
+		or (mySize >= 9.0)
+	)
+
+	if rivalHuntEnabled then
+		-- 1. Only scoop GENUINE giant kill-loot cubes right beside us (within 3 tiers of our head & >= myExact/8)!
 		local lootCube, lootScore = nil, -1
 		for _, c in ipairs(v:GetChildren()) do
 			if c.Name == "Cube" and c:IsA("BasePart") then
@@ -5216,16 +5322,17 @@ function F.scanTargets(me, myStableSz, radius, safe, threatSnakes, threatHeads, 
 					local cp = c.Position
 					if cp.Y > -500 and cp.Y <= mpY + 18 and c.Size.X <= maxEdibleCubeSize then
 						local d = math.sqrt((cp.X - mpX) ^ 2 + (cp.Z - mpZ) ^ 2)
-						if d < 105 then
+						if d < 95 then
 							local cEx = F.readExactCubeValue(c, false)
 							local highValLoot = false
-							if myExact and cEx then
-								-- NEVER fall back to Size.X when exact values are known (Size.X caps at ~28.8!)
-								highValLoot = (cEx >= myExact / 16)
-							elseif not (myExact and myExact >= 1e24) then
-								highValLoot = (c.Size.X >= mySize * 0.88)
+							if mySize < 28.2 then
+								-- Physical size check guarantees tiny 2/16/256 floor cubes NEVER trigger GiantLoot!
+								highValLoot = (c.Size.X >= mySize - 0.85) and (not (myExact and cEx) or cEx >= myExact / 8)
+							elseif myExact and cEx then
+								highValLoot = (c.Size.X >= 27.5) and (cEx >= myExact / 8)
 							end
-							if highValLoot and not (w and F.isSegmentBlockedByWall(w, mpX, mpZ, cp.X, cp.Z, myHalf, c.Size.X * 0.25)) then
+							local unsafeLoot = safe and #threatHeads > 0 and F.pointInThreatZone(cp.X, cp.Z, myHalf, 10, threatSnakes, threatHeads)
+							if highValLoot and not unsafeLoot and not (w and F.isSegmentBlockedByWall(w, mpX, mpZ, cp.X, cp.Z, myHalf, c.Size.X * 0.25)) then
 								local sc = (c.Size.X * 100) / (d + 10)
 								if sc > lootScore then
 									lootScore = sc
@@ -5246,12 +5353,12 @@ function F.scanTargets(me, myStableSz, radius, safe, threatSnakes, threatHeads, 
 			ST.currentTargetKind = "cube"
 			ST.currentTargetLabel = "GiantLoot"
 			ST.currentTargetRivalRank = 0
-			local lbl = ("%s GIANT LOOT: sz %.1f (d=%d)"):format(stratTag, lootCube.Size.X, math.floor(ld))
+			local lEx = F.readExactCubeValue(lootCube, false)
+			local lbl = ("%s GIANT LOOT: %s (d=%d)"):format(stratTag, lEx and F.formatShort(lEx) or ("sz " .. ("%.1f"):format(lootCube.Size.X)), math.floor(ld))
 			return lootCube, Vector3.new(lcp.X, mpY, lcp.Z), true, false, lbl
 		end
 
-		-- Target top leaderboard rivals beneath us (#2 -> #3 -> #4) strictly weighted by REAL VALUE!
-		-- Find the strongest live edible rival first so we NEVER detour for a tiny 4K snake when #2 (524K) is alive!
+		-- 2. Full-map hunt of the strongest safe edible rivals beneath us (#2/#3/#4 when #1; #3/#4/#5 when #2!)
 		local maxLiveRivalExact = 0
 		local maxLiveRivalSz = 0
 		for _, sn in ipairs(preySnakes) do
@@ -5270,12 +5377,21 @@ function F.scanTargets(me, myStableSz, radius, safe, threatSnakes, threatHeads, 
 
 		local bestRival, bestRivalScore = nil, -1e18
 		for _, sn in ipairs(preySnakes) do
-			if sn.fullPrey and sn.rivalRank and sn.rivalRank <= 6 then
-				-- Strictly skip worthless tiny ants (< 10% of the biggest live rival's value) when real contenders exist!
-				if maxLiveRivalExact > 0 and sn.headExact and sn.headExact < maxLiveRivalExact * 0.10 then
+			if sn.fullPrey and sn.rivalRank and sn.rivalRank <= 8 then
+				-- In non-KING mode (#2/#3), require rival to be genuinely juicy (>= 1/64 of our size or within 6 tiers of our head or top-5 HUD rival!)
+				local isJuicyContender = isKingMode
+					or (sn.hudMatchedRank ~= nil and sn.hudMatchedRank <= 5)
+					or (myExact and sn.headExact and sn.headExact >= myExact / 64)
+					or (mySize < 28.2 and sn.headSize >= mySize - 1.75)
+				if not isJuicyContender then
 					continue
 				end
-				if maxLiveRivalExact > 0 and (not sn.headExact) and sn.headSize < maxLiveRivalSz * 0.72 then
+
+				-- Strictly skip worthless tiny ants (< 5% of the biggest live rival's value) when real contenders exist!
+				if maxLiveRivalExact > 0 and sn.headExact and sn.headExact < maxLiveRivalExact * 0.05 then
+					continue
+				end
+				if maxLiveRivalExact > 0 and (not sn.headExact) and sn.headSize < maxLiveRivalSz - 1.2 then
 					continue
 				end
 
@@ -5293,19 +5409,24 @@ function F.scanTargets(me, myStableSz, radius, safe, threatSnakes, threatHeads, 
 						local d = math.sqrt(dx * dx + dz * dz)
 						if d < 2400 then
 							local aimX, aimZ = F.computeInterceptXZ(w, mpX, mpZ, myHalf, headSeg.x, headSeg.z, headSeg.vx, headSeg.vz, d)
-							local unsafe = safe and #threatHeads > 0 and F.pointInThreatZone(aimX, aimZ, myHalf, 8, threatSnakes, threatHeads)
+							local unsafe = safe and #threatHeads > 0 and (
+								F.pointInThreatZone(headSeg.x, headSeg.z, myHalf, 10, threatSnakes, threatHeads)
+								or F.pointInThreatZone(aimX, aimZ, myHalf, 10, threatSnakes, threatHeads)
+								or F.isTargetCornerTrap(aimX, aimZ, arena, threatHeads)
+								or F.segmentBlockedByThreat(mpX, mpZ, aimX, aimZ, myHalf, threatSnakes, threatHeads)
+							)
 							if not unsafe then
+								local rankOffset = math.max(1, sn.rivalRank - (myRank or 1))
 								local rankMult
-								if sn.rivalRank == 2 then
-									rankMult = 6.0
-								elseif sn.rivalRank == 3 then
-									rankMult = 3.2
-								elseif sn.rivalRank == 4 then
-									rankMult = 1.8
+								if rankOffset == 1 then
+									rankMult = 6.0 -- Immediate rival right beneath us (#2 when #1, #3 when #2!)
+								elseif rankOffset == 2 then
+									rankMult = 3.6
+								elseif rankOffset == 3 then
+									rankMult = 2.0
 								else
 									rankMult = 1.0
 								end
-								-- Value weight dominates distance so #2 (524K) at 600 studs ALWAYS beats #5 (4K) at 30 studs!
 								local valFactor
 								if maxLiveRivalExact > 0 and sn.headExact then
 									valFactor = (sn.headExact / maxLiveRivalExact) ^ 0.90
@@ -5317,7 +5438,6 @@ function F.scanTargets(me, myStableSz, radius, safe, threatSnakes, threatHeads, 
 								local receding = (headSeg.vx * ux) + (headSeg.vz * uz)
 								local chasePen = (d > 160 and receding > 25) and (receding * 1.2) or 0
 								local sc = (valFactor * rankMult * 10000) / (d + chasePen + 180)
-								-- Commit hysteresis only on genuinely worthy rivals!
 								if headSeg.part == ST.currentTarget then
 									sc = sc * (d < 120 and 1.85 or 1.35)
 								end
@@ -5439,10 +5559,10 @@ function F.scanTargets(me, myStableSz, radius, safe, threatSnakes, threatHeads, 
 							local sz = c.Size.X
 							if megaLateGame then
 								local worthIt = false
-								if myExact and ex then
-									worthIt = (ex >= myExact / 32)
-								elseif not (myExact and myExact >= 1e24) then
-									worthIt = (sz >= mySize * 0.88)
+								if mySize < 28.2 then
+									worthIt = (sz >= mySize - 1.45) and (not (myExact and ex) or ex >= myExact / 32)
+								elseif myExact and ex then
+									worthIt = (sz >= 27.5) and (ex >= myExact / 32)
 								end
 								if not worthIt then
 									continue
@@ -6296,7 +6416,7 @@ function F.stepSteer()
 				end
 
 				local isPickup = (ST.currentTargetKind == "dice" or ST.currentTargetKind == "gift" or ST.currentTargetKind == "powerup")
-				local isPriorityPath = isPickup or (ST.currentTargetRivalRank >= 2 and ST.currentTargetRivalRank <= 6)
+				local isPriorityPath = isPickup or (ST.currentTargetRivalRank >= 2 and ST.currentTargetRivalRank <= 8)
 				local alreadyTouchedPickup = isPickup and (C.pickupTouchedAt[target] ~= nil or (ST.currentTargetRoot and C.pickupTouchedAt[ST.currentTargetRoot] ~= nil))
 
 				if alreadyTouchedPickup and ST.currentHeading then
@@ -7398,7 +7518,7 @@ genv.MERGE_CLEANUP = function()
 	ST.currentTarget, ST.currentTargetRoot, ST.currentTargetIsSnake, ST.currentTargetKind, ST.currentTargetRivalRank = nil, nil, false, "none", 0
 	ST.currentHeading, ST.prevHeadPos, ST.bypassSide, ST.bypassTargetPart = nil, nil, 0, nil
 	ST.isFleeingState, ST.lastFleeDir, ST.orbitSign, ST.jukeSide, ST.jukeUntil, ST.fleeLockUntil = false, nil, 0, 0, 0, 0
-	ST.lockPart, ST.antiCircleDir, ST.antiCircleUntil = nil, nil, 0
+	ST.lockPart, ST.antiCircleDir, ST.antiCircleUntil, ST.lastKnownMyExact = nil, nil, 0, nil
 	C.trailBuf = {}
 	C.arenaCache.data = nil
 	genv.MERGE_INF = false
