@@ -1,4 +1,4 @@
--- Merge.io — Standalone Merged Script (v24.0 — Overnight AFK Auto-Portal & Default Auto-Play + Auto-Claim Quests + Pre-Combat Tail Bailout)
+-- Merge.io — Standalone Merged Script (v26.0 — Auto-ZIP Telemetry Compressor + Evade-Safe Pickup Lock + v25 UI Fixes)
 -- Replaces Skyline Network Loader + Loader Core + Merge.io.lua
 -- Load via: loadstring(game:HttpGet("https://raw.githubusercontent.com/AdaptCharm/lua/main/Merge.io.lua?t=" .. os.time()))()
 
@@ -6,12 +6,14 @@ local CONFIG = {
 	GAME_ID = 10780713236, -- Merge.io Universe/GameId
 	ENFORCE_GAME_ID = true,
 	UI_LIB_URL = "https://gitlab.com/skyline-network-team/skyline-network/-/raw/main/Skyline%20Network/Skyline%20Network%20UI.luau?ref_type=heads",
-	SCRIPT_VERSION = "24.0",
+	SCRIPT_VERSION = "26.0",
 	LOG_FOLDER = "MergeIO_Logs",
 	LOG_FILE = "MergeIO_Logs/rounds.json",
 	LIVE_LOG_FILE = "MergeIO_Logs/live_round.json",
 	VISITED_SERVERS_FILE = "MergeIO_Logs/visited_servers.json",
 	HANDOFF_FILE = "MergeIO_Logs/handoff.json",
+	ZIP_FILE = "MergeIO_Logs.zip",
+	ZIP_LIVE_INTERVAL_SEC = 12.0,
 	GITHUB_RAW_URL = "https://raw.githubusercontent.com/AdaptCharm/lua/main/Merge.io.lua",
 	LIVE_FLUSH_SEC = 0.75,
 	MAX_STORED_ROUNDS = 40,
@@ -583,6 +585,7 @@ OPT.targetPowerups = false -- PRIORITY #3: PowerOrbs OFF by default (Orb/Ring lo
 OPT.smartLeaderboardStrategy = true -- Auto-switch: KING #1 (hunt #2/#3/#4 rivals) <-> CLIMBER #2+ (evade + rapid growth)
 OPT.smartSkipWeakCubes = true -- Automatically skip worthless low-tier floor cubes once huge / #1 (patrol center for Dice & Rare Gifts!)
 OPT.liveTelemetry = true -- Stream real-time current-round telemetry to MergeIO_Logs/live_round.json with [USER]/[BOT] prefixes
+OPT.autoZipLogs = true -- Automatically compress telemetry JSON files into MergeIO_Logs.zip whenever updated
 OPT.killBeforeDice = true -- Smart Kill-Before-Dice: finish a close high-value kill first, THEN multiply with Dice!
 OPT.autoPlaytimeGifts = true -- Auto-claim Playtime Gifts (including 1h Big Prize) by default
 OPT.autoClaimQuests = true -- Auto-claim completed Quests (Daily / Weekly / Achievements + Completion Rewards) by default
@@ -592,6 +595,7 @@ OPT.autoGemUpgrades = true -- Auto-upgrade abilities with free Gems/Diamonds (st
 OPT.autoPickPerks = true -- Auto-open red Perk Card button & pick best growth/speed card (Turbo, Double Dash, Magnet, etc.)
 OPT.autoUseActivePerk = true -- Auto-trigger active perk (Dash / Double Dash) for lunge-kills, Dice sprints & escapes!
 OPT.autoEnterPortal = true -- Overnight AFK: automatically dismiss popups & walk through the Play portal after joining/hopping!
+OPT.autoMinimizeMenu = true -- Overnight AFK: auto-minimize the script menu after server hop or entering the Play portal
 OPT.antiAfk = true -- Overnight AFK: prevent Roblox 20-minute idle disconnect by default!
 OPT.emergencyBailout = true -- PRE-COMBAT ESCAPE: Hop servers BEFORE killer bites tail/triggers combat tag!
 OPT.bailoutHopGap = 64 -- Trigger pre-cached Server Hop when doomed (0 safe rays >= 0.20s) within this REAL head gap (studs)
@@ -701,6 +705,11 @@ ST.lastDryRunLogT = 0
 ST.questsClaimedCount = 0
 ST.questClaimBusy = false
 ST.lastQuestCheckT = 0
+ST.questBackoffUntil = 0
+ST.perkLockedAtLevel = -1
+ST.perkLockedUntil = 0
+C.giftBtnBlacklist = setmetatable({}, { __mode = "k" })
+ST.wasInLobby = false
 ST.lobbyStatus = "Lobby: idle"
 ST.lobbyPortalCache = { t = 0, pos = nil, part = nil, label = nil }
 ST.lobbyNearPortalSince = 0
@@ -722,6 +731,11 @@ ST.liveLinesWritten = 0
 ST.liveLastFlushT = 0
 ST.liveLastTickLogT = 0
 ST.liveFileReady = false
+ST.zipBusy = false
+ST.zipDirty = false
+ST.lastZipClock = 0
+ST.lastZipBytes = 0
+ST.lastZipRawBytes = 0
 C.livePendingLines = {}
 C.liveAllLines = {}
 C.trailBuf = {}
@@ -2018,6 +2032,7 @@ function F.saveHandoffState(reason)
 			reason = reason or "hop",
 			godFarm = OPT.godFarm,
 			autoEnterPortal = OPT.autoEnterPortal,
+			autoMinimizeMenu = OPT.autoMinimizeMenu,
 			autoClaimQuests = OPT.autoClaimQuests,
 			antiAfk = OPT.antiAfk,
 			serverHunter = OPT.serverHunter,
@@ -2147,6 +2162,7 @@ function F.hardDisconnectNow(reasonMsg)
 	}, false, nil, true)
 	pcall(F.finalizeAndSaveRound, "emergency_disconnect", true)
 	pcall(F.flushLiveTelemetry, true)
+	pcall(F.scheduleTelemetryZip, true, true)
 	pcall(function()
 		LP:Kick("Merge.io Emergency Escape (Size Saved): " .. tostring(reasonMsg or "threat too close"))
 	end)
@@ -2163,6 +2179,8 @@ function F.executeServerHopOrDisconnect(reason, preferPopulated, allowKickFallba
 
 	F.markServerVisited(game.JobId, 1200)
 	F.saveHandoffState(reason)
+	pcall(F.flushLiveTelemetry, true)
+	pcall(F.scheduleTelemetryZip, true, true)
 	F.queueSelfOnTeleport()
 
 	pcall(F.appendLiveLine, {
@@ -2486,13 +2504,15 @@ local ROBUX_BLOCK_WORDS = {
 	"buy ", "purchase", "skip", "199", "999", "499", "299", "69",
 }
 
-function F.fireGuiButton(btn)
+function F.fireGuiButton(btn, tryAllSignals)
 	if not btn or not btn.Parent then
 		return false
 	end
 	local fired = false
 	if type(getconnections) == "function" then
-		for _, sigName in ipairs({ "Activated", "MouseButton1Click", "MouseButton1Down" }) do
+		local sigs = tryAllSignals and { "Activated", "MouseButton1Click", "MouseButton1Down", "MouseButton1Up" }
+			or { "Activated", "MouseButton1Click", "MouseButton1Down" }
+		for _, sigName in ipairs(sigs) do
 			local okSig, sig = pcall(function() return btn[sigName] end)
 			if okSig and sig then
 				local okC, conns = pcall(getconnections, sig)
@@ -2501,7 +2521,20 @@ function F.fireGuiButton(btn)
 						pcall(function() conn:Fire() end)
 						fired = true
 					end
-					if fired then
+					if fired and not tryAllSignals then
+						break
+					end
+				end
+			end
+		end
+	end
+	if (not fired or tryAllSignals) and type(firesignal) == "function" then
+		for _, sigName in ipairs({ "Activated", "MouseButton1Click" }) do
+			local okSig, sig = pcall(function() return btn[sigName] end)
+			if okSig and sig then
+				if pcall(firesignal, sig) then
+					fired = true
+					if not tryAllSignals then
 						break
 					end
 				end
@@ -2511,7 +2544,31 @@ function F.fireGuiButton(btn)
 	return fired
 end
 
+-- Checks if `desc` is visible all the way up to `stopAt` (ignores hidden child frames like DoneFrame.Visible = false!)
+function F.isVisibleWithin(desc, stopAt)
+	local cur = desc
+	local depth = 0
+	while cur and cur ~= stopAt and depth < 14 do
+		depth = depth + 1
+		if cur:IsA("GuiObject") then
+			if not cur.Visible then
+				return false
+			end
+		elseif cur:IsA("LayerCollector") then
+			if not cur.Enabled then
+				return false
+			end
+			break
+		end
+		cur = cur.Parent
+	end
+	return true
+end
+
 function F.collectGuiTextLower(inst)
+	if not inst then
+		return "", ""
+	end
 	local parts = {}
 	if inst:IsA("TextButton") or inst:IsA("TextLabel") then
 		if type(inst.Text) == "string" and inst.Text ~= "" then
@@ -2519,7 +2576,7 @@ function F.collectGuiTextLower(inst)
 		end
 	end
 	for _, d in ipairs(inst:GetDescendants()) do
-		if (d:IsA("TextLabel") or d:IsA("TextButton")) and d.Visible then
+		if (d:IsA("TextLabel") or d:IsA("TextButton")) and d.Visible and F.isVisibleWithin(d, inst) then
 			if type(d.Text) == "string" and d.Text ~= "" then
 				parts[#parts + 1] = d.Text:gsub("<[^>]+>", " ")
 			end
@@ -2543,7 +2600,7 @@ function F.hasRobuxIndicator(inst, textLower)
 		for _, d in ipairs(inst:GetDescendants()) do
 			local dn = d.Name:lower()
 			if dn:find("robux") or dn:find("devproduct") or dn:find("gamepass") then
-				if not d:IsA("GuiObject") or d.Visible then
+				if not d:IsA("GuiObject") or (d.Visible and F.isVisibleWithin(d, inst)) then
 					return true
 				end
 			end
@@ -2552,12 +2609,91 @@ function F.hasRobuxIndicator(inst, textLower)
 	return false
 end
 
--- 1. PLAYTIME GIFTS (Claims all unlocked milestone gifts + 1h Big Prize!)
+-- Auto-minimizes the Skyline Network script menu so Overnight AFK never leaves the menu blocking the center of the screen!
+function F.minimizeScriptMenu()
+	local minimized = false
+	pcall(function()
+		local roots = {}
+		if type(gethui) == "function" then
+			local okH, h = pcall(gethui)
+			if okH and h then roots[#roots + 1] = h end
+		end
+		local okCG, cg = pcall(function() return game:GetService("CoreGui") end)
+		if okCG and cg then roots[#roots + 1] = cg end
+		local pg = LP:FindFirstChild("PlayerGui")
+		if pg then roots[#roots + 1] = pg end
+
+		for _, root in ipairs(roots) do
+			for _, gui in ipairs(root:GetChildren()) do
+				if gui:IsA("ScreenGui") and gui.Enabled then
+					local hasOurTitle = false
+					local ourWindowFrame = nil
+					for _, d in ipairs(gui:GetDescendants()) do
+						if d:IsA("TextLabel") and d.Visible and type(d.Text) == "string" then
+							local t = d.Text
+							if t:find("Custom Build v") or t:find("Smart auto play") then
+								hasOurTitle = true
+								local p = d.Parent
+								while p and p.Parent and p.Parent ~= gui do
+									p = p.Parent
+								end
+								if p and p:IsA("GuiObject") then
+									ourWindowFrame = p
+								end
+								break
+							end
+						end
+					end
+					if hasOurTitle then
+						local searchRoot = ourWindowFrame or gui
+						-- Look for the "-" minimize button in the Skyline Network titlebar!
+						local minBtn = nil
+						for _, b in ipairs(searchRoot:GetDescendants()) do
+							if b:IsA("GuiButton") and F.isGuiTrulyVisible(b) and b.AbsoluteSize.X <= 48 and b.AbsoluteSize.Y <= 48 then
+								local raw, low = F.collectGuiTextLower(b)
+								local bn = b.Name:lower()
+								if raw == "-" or raw == "–" or raw == "—" or raw == "_" or bn:find("min") then
+									minBtn = b
+									break
+								end
+							end
+						end
+						if minBtn then
+							F.fireGuiButton(minBtn, false)
+							minimized = true
+							return
+						end
+					end
+				end
+			end
+		end
+	end)
+	return minimized
+end
+
+-- 1. PLAYTIME GIFTS (Claims ONLY unlocked unclaimed Playtime milestones + 1h Big Prize; never spams already-opened daily gifts!)
+function F.hasAlreadyOpenedToast()
+	local found = false
+	pcall(function()
+		for _, d in ipairs(MS:GetDescendants()) do
+			if d:IsA("TextLabel") and d.Visible and F.isGuiTrulyVisible(d) then
+				local low = (d.Text or ""):lower()
+				if low:find("already opened") or low:find("already claimed") then
+					found = true
+					break
+				end
+			end
+		end
+	end)
+	return found
+end
+
 function F.claimGifts()
 	local ps = MS:FindFirstChild("PlaytimeScreen")
 	if not ps then
 		return 0
 	end
+	local now = os.clock()
 	local claimed = 0
 	local fired = {}
 
@@ -2565,20 +2701,39 @@ function F.claimGifts()
 		if not b or fired[b] or not b:IsA("GuiButton") then
 			return
 		end
-		local lock = container and container:FindFirstChild("Lock")
-		local check = container and container:FindFirstChild("Check")
-		if (lock and lock.Visible) or (check and check.Visible) then
+		local blExp = C.giftBtnBlacklist[b]
+		if blExp and now < blExp then
 			return
 		end
+		-- Ignore hidden buttons or buttons whose parent inside PlaytimeScreen is hidden!
+		if (not b.Visible) or (not F.isVisibleWithin(b, ps)) then
+			return
+		end
+		if container then
+			local lock = container:FindFirstChild("Lock")
+			local check = container:FindFirstChild("Check")
+			local done = container:FindFirstChild("Done") or container:FindFirstChild("Claimed")
+			if (lock and lock.Visible) or (check and check.Visible) or (done and done.Visible) then
+				return
+			end
+			local _, cTxt = F.collectGuiTextLower(container)
+			if cTxt:find("claimed") or cTxt:find("opened") or cTxt:find("locked") or cTxt:find("done") or cTxt:find("tomorrow") or cTxt:match("%d+:%d+") then
+				return
+			end
+		end
 		local _, txtLow = F.collectGuiTextLower(b)
-		if txtLow:find("claimed") or txtLow:find("locked") or F.hasRobuxIndicator(b, txtLow) then
+		if txtLow:find("claimed") or txtLow:find("opened") or txtLow:find("locked") or txtLow:find("done") or txtLow:find("tomorrow") or F.hasRobuxIndicator(b, txtLow) then
 			return
 		end
 		if txtLow == "" or txtLow:find("claim") or b.Name:lower():find("claim") then
 			fired[b] = true
-			if F.fireGuiButton(b) then
-				claimed = claimed + 1
+			if F.fireGuiButton(b, false) then
 				task.wait(0.28)
+				if F.hasAlreadyOpenedToast() then
+					C.giftBtnBlacklist[b] = os.clock() + 3600
+				else
+					claimed = claimed + 1
+				end
 			end
 		end
 	end
@@ -2609,8 +2764,7 @@ function F.claimGifts()
 	return claimed
 end
 
-
--- 1B. AUTO-CLAIM QUESTS (Daily / Weekly / Achievements + Completion Rewards — Strictly Robux-safe!)
+-- 1B. AUTO-CLAIM QUESTS (Daily / Weekly / Achievements + Completion Rewards — Reliably claims ALL & ALWAYS closes!)
 function F.findQuestsHudButton()
 	local bestBtn, badgeCount = nil, 0
 	pcall(function()
@@ -2619,24 +2773,38 @@ function F.findQuestsHudButton()
 				local dn = d.Name:lower()
 				local _, low = F.collectGuiTextLower(d)
 				if dn:find("quest") or low == "quests" or low:find("^quests") or low:find("quests%s*|%s*%d+") then
-					local cnt = 0
-					local badge = d:FindFirstChild("Badge")
-					local cLbl = badge and (badge:FindFirstChild("Count") or badge:FindFirstChildWhichIsA("TextLabel"))
-					if cLbl and F.isGuiTrulyVisible(cLbl) then
-						cnt = tonumber((cLbl.Text or ""):match("%d+")) or 0
-					else
-						for _, sub in ipairs(d:GetDescendants()) do
-							if sub:IsA("TextLabel") and F.isGuiTrulyVisible(sub) then
-								local n = tonumber((sub.Text or ""):match("^%s*(%d+)%s*$"))
-								if n and n > cnt then
-									cnt = n
+					-- Exclude buttons inside the Quests modal itself (only match left-side HUD button!)
+					local inModal = false
+					local anc = d.Parent
+					while anc and anc ~= MS do
+						if anc.Name:lower():find("quest") and anc.Parent == MS then
+							inModal = true
+							break
+						end
+						anc = anc.Parent
+					end
+					if not inModal then
+						local cnt = 0
+						local badge = d:FindFirstChild("Badge")
+						if badge and F.isGuiTrulyVisible(badge) then
+							local cLbl = badge:FindFirstChild("Count") or badge:FindFirstChildWhichIsA("TextLabel")
+							if cLbl and F.isGuiTrulyVisible(cLbl) then
+								cnt = tonumber((cLbl.Text or ""):match("^%s*(%d+)%s*$")) or 0
+							end
+						else
+							for _, sub in ipairs(d:GetDescendants()) do
+								if sub:IsA("TextLabel") and F.isGuiTrulyVisible(sub) then
+									local n = tonumber((sub.Text or ""):match("^%s*(%d+)%s*$"))
+									if n and n > cnt and n <= 50 then
+										cnt = n
+									end
 								end
 							end
 						end
+						bestBtn = d
+						badgeCount = cnt
+						break
 					end
-					bestBtn = d
-					badgeCount = cnt
-					break
 				end
 			end
 		end
@@ -2667,40 +2835,177 @@ function F.findQuestsScreen()
 	return nil
 end
 
-function F.claimVisibleQuestButtonsIn(root, requireVisible)
+-- Checks whether the Quests panel is ACTUALLY open on screen (not just a wrapper ScreenGui/Frame with Visible=true!)
+function F.isQuestsWindowOpen(qs)
+	if not qs or not qs.Parent then
+		return false
+	end
+	local open = false
+	pcall(function()
+		local vp = Cam and Cam.ViewportSize or Vector2.new(1280, 720)
+		for _, d in ipairs(qs:GetDescendants()) do
+			if d:IsA("TextLabel") and d.Visible and F.isGuiTrulyVisible(d) then
+				local low = (d.Text or ""):lower()
+				if low == "quests" or low == "daily quests" or low == "weekly quests" or low == "achievements" then
+					local pos = d.AbsolutePosition
+					local sz = d.AbsoluteSize
+					if sz.X > 10 and sz.Y > 8 and pos.X >= -20 and pos.X < vp.X + 20 and pos.Y >= -20 and pos.Y < vp.Y + 20 then
+						open = true
+						break
+					end
+				end
+			end
+		end
+	end)
+	return open
+end
+
+function F.closeQuestsWindow(qs, hudBtn)
+	if not F.isQuestsWindowOpen(qs) then
+		return true
+	end
+
+	-- 1. Try explicit Close / X button by name or text
+	local closeBtn = nil
+	local fallbackTopRightBtn = nil
+	local bestCornerScore = -1e9
+	pcall(function()
+		for _, d in ipairs(qs:GetDescendants()) do
+			if d:IsA("GuiButton") and F.isGuiTrulyVisible(d) then
+				local dn = d.Name:lower()
+				local raw, low = F.collectGuiTextLower(d)
+				if dn:find("close") or dn:find("exit") or dn == "x" or low == "x" or raw == "×" or raw == "✕" or low == "close" then
+					closeBtn = d
+					break
+				end
+				-- Track small top-right square button (red X ImageButton with no text!)
+				local sz = d.AbsoluteSize
+				if sz.X >= 18 and sz.X <= 82 and sz.Y >= 18 and sz.Y <= 82 and not low:find("claim") and not low:find("daily") and not low:find("weekly") and not low:find("achievement") then
+					local sc = d.AbsolutePosition.X - d.AbsolutePosition.Y * 1.4
+					if sc > bestCornerScore then
+						bestCornerScore = sc
+						fallbackTopRightBtn = d
+					end
+				end
+			end
+		end
+	end)
+
+	local targetClose = closeBtn or fallbackTopRightBtn
+	if targetClose then
+		F.fireGuiButton(targetClose, false)
+		task.wait(0.18)
+		if not F.isQuestsWindowOpen(qs) then
+			return true
+		end
+		-- Retry with all signals (in case Close is bound to MouseButton1Click instead of Activated)
+		F.fireGuiButton(targetClose, true)
+		task.wait(0.18)
+		if not F.isQuestsWindowOpen(qs) then
+			return true
+		end
+	end
+
+	-- 2. Fallback: toggle via left-side HUD Quests button
+	if hudBtn and hudBtn.Parent then
+		F.fireGuiButton(hudBtn, false)
+		task.wait(0.18)
+	end
+	return not F.isQuestsWindowOpen(qs)
+end
+
+-- Helper: checks if a Claim button is still showing "Claim" (and not flipped to "Done")
+function F.isClaimButtonStillActive(btn, labelRef)
+	if not btn or not btn.Parent or not F.isGuiTrulyVisible(btn) then
+		return false
+	end
+	if labelRef and (not labelRef.Parent or not F.isGuiTrulyVisible(labelRef)) then
+		return false
+	end
+	local _, low = F.collectGuiTextLower(btn)
+	if labelRef and low == "" then
+		low = (labelRef.Text or ""):lower()
+	end
+	if low:find("done") or low:find("claimed") then
+		return false
+	end
+	return low:find("claim") ~= nil or btn.Name:lower():find("claim") ~= nil
+end
+
+-- Finds & clicks EVERY green "Claim" button on the currently open Quests tab (handles TextButtons, ImageButtons, and sibling-label overlays!)
+function F.claimVisibleQuestButtonsIn(root)
 	if not root then
 		return 0
 	end
 	local claimed = 0
 	local fired = {}
-	for pass = 1, 2 do
-		local passHits = 0
+
+	for pass = 1, 3 do
+		local candidates = {}
 		pcall(function()
+			-- Method 1: Direct GuiButtons whose visible text/name says "Claim"
 			for _, d in ipairs(root:GetDescendants()) do
-				if d:IsA("GuiButton") and not fired[d] then
-					if (not requireVisible) or F.isGuiTrulyVisible(d) then
-						local _, low = F.collectGuiTextLower(d)
-						local dn = d.Name:lower()
-						local isClaimText = (low == "claim") or (low:find("^claim%s*$") ~= nil) or (low:find("claim") and not low:find("claimed"))
-						local isDone = low:find("done") or low:find("claimed") or low:find("locked") or low:find("progress")
-						if (isClaimText or dn:find("claim")) and (not isDone) and (not F.hasRobuxIndicator(d, low)) then
-							fired[d] = true
-							if F.fireGuiButton(d) then
-								claimed = claimed + 1
-								passHits = passHits + 1
-								ST.questsClaimedCount = ST.questsClaimedCount + 1
-								task.wait(0.24)
+				if d:IsA("GuiButton") and not fired[d] and F.isGuiTrulyVisible(d) then
+					local _, low = F.collectGuiTextLower(d)
+					local dn = d.Name:lower()
+					local isClaimText = (low == "claim") or (low:find("^claim%s*$") ~= nil) or (low:find("claim") and not low:find("claimed"))
+					local isDone = low:find("done") or low:find("claimed") or low:find("locked") or low:find("progress")
+					local isTab = low:find("daily") or low:find("weekly") or low:find("achievement")
+					if (isClaimText or dn:find("claim")) and (not isDone) and (not isTab) and (not F.hasRobuxIndicator(d, low)) then
+						candidates[#candidates + 1] = { btn = d, lbl = nil }
+					end
+				end
+			end
+
+			-- Method 2: Visible "Claim" TextLabels whose clickable GuiButton is a parent OR sibling overlay!
+			local seenBtn = {}
+			for _, c in ipairs(candidates) do seenBtn[c.btn] = true end
+			for _, d in ipairs(root:GetDescendants()) do
+				if d:IsA("TextLabel") and d.Visible and F.isGuiTrulyVisible(d) then
+					local low = (d.Text or ""):gsub("<[^>]+>", ""):match("^%s*(.-)%s*$"):lower()
+					if low == "claim" then
+						local btn = d:FindFirstAncestorWhichIsA("GuiButton")
+						if not btn and d.Parent then
+							btn = d.Parent:FindFirstChildWhichIsA("GuiButton")
+							if not btn and d.Parent.Parent then
+								btn = d.Parent.Parent:FindFirstChildWhichIsA("GuiButton")
 							end
+						end
+						if btn and not fired[btn] and not seenBtn[btn] and F.isGuiTrulyVisible(btn) and not F.hasRobuxIndicator(btn, low) then
+							seenBtn[btn] = true
+							candidates[#candidates + 1] = { btn = btn, lbl = d }
 						end
 					end
 				end
 			end
 		end)
+
+		local passHits = 0
+		for _, item in ipairs(candidates) do
+			local btn = item.btn
+			if not fired[btn] and F.isClaimButtonStillActive(btn, item.lbl) then
+				fired[btn] = true
+				-- First try standard single-signal fire, then escalate to all signals ONLY if still showing "Claim"!
+				F.fireGuiButton(btn, false)
+				task.wait(0.18)
+				if F.isClaimButtonStillActive(btn, item.lbl) then
+					F.fireGuiButton(btn, true)
+					task.wait(0.22)
+				end
+				if not F.isClaimButtonStillActive(btn, item.lbl) then
+					claimed = claimed + 1
+					passHits = passHits + 1
+					ST.questsClaimedCount = ST.questsClaimedCount + 1
+				end
+			end
+		end
+
 		if passHits == 0 then
 			break
 		end
-		task.wait(0.22) -- Allow newly unlocked Daily/Weekly Completion Reward button to appear!
+		task.wait(0.24) -- Wait for Daily/Weekly Completion Reward to flip to green "Claim"!
 	end
+
 	return claimed
 end
 
@@ -2711,79 +3016,70 @@ function F.claimQuests(forceOpen)
 	if (not forceOpen) and ST.isFleeingState then
 		return 0
 	end
+	local now = os.clock()
+	if (not forceOpen) and now < ST.questBackoffUntil then
+		return 0
+	end
 
 	ST.questClaimBusy = true
 	local totalClaimed = 0
 
-	-- Step A: Try silent background claim first if QuestScreen already has mounted Claim buttons
 	local qs = F.findQuestsScreen()
-	if qs then
-		totalClaimed = totalClaimed + F.claimVisibleQuestButtonsIn(qs, false)
-	end
-
-	-- Step B: If the left HUD Quests button still shows a red badge > 0 (or manual button tapped), open Quests -> sweep Daily / Weekly / Achievements -> close X!
 	local hudBtn, badgeCount = F.findQuestsHudButton()
-	if hudBtn and (badgeCount > 0 or forceOpen) and (not ST.isFleeingState or forceOpen) then
-		local wasOpen = qs and F.isGuiTrulyVisible(qs)
-		if not wasOpen then
-			F.fireGuiButton(hudBtn)
-			task.wait(0.30)
+	local wasOpen = F.isQuestsWindowOpen(qs)
+
+	-- Only open Quests when there's actually a red badge > 0 (or manual button tapped) — or if already open!
+	if (badgeCount > 0 or forceOpen or wasOpen) and (not ST.isFleeingState or forceOpen) then
+		if not wasOpen and hudBtn then
+			F.fireGuiButton(hudBtn, false)
+			task.wait(0.32)
 			qs = F.findQuestsScreen()
 		end
 
-		if qs then
+		if qs and F.isQuestsWindowOpen(qs) then
 			-- Claim immediately on current tab
-			totalClaimed = totalClaimed + F.claimVisibleQuestButtonsIn(qs, true)
+			totalClaimed = totalClaimed + F.claimVisibleQuestButtonsIn(qs)
 
-			-- Sweep Daily, Weekly, and Achievements tabs!
-			local tabBtns = {}
+			-- Gather Daily, Weekly, Achievements tabs in deterministic order (Daily first!)
+			local tabOrder = {}
 			pcall(function()
 				for _, d in ipairs(qs:GetDescendants()) do
 					if d:IsA("GuiButton") and F.isGuiTrulyVisible(d) then
 						local _, low = F.collectGuiTextLower(d)
-						if low:find("daily") or low:find("weekly") or low:find("achievement") then
-							if not low:find("completion") and not low:find("claim") and not F.hasRobuxIndicator(d, low) then
-								tabBtns[#tabBtns + 1] = d
+						if not low:find("completion") and not low:find("claim") and not F.hasRobuxIndicator(d, low) then
+							local pri = low:find("daily") and 1 or (low:find("weekly") and 2 or (low:find("achievement") and 3 or nil))
+							if pri then
+								tabOrder[#tabOrder + 1] = { pri = pri, btn = d }
 							end
 						end
 					end
 				end
 			end)
+			table.sort(tabOrder, function(a, b) return a.pri < b.pri end)
 
-			for _, tb in ipairs(tabBtns) do
+			for _, tb in ipairs(tabOrder) do
 				if ST.isFleeingState and not forceOpen then
 					break
 				end
-				F.fireGuiButton(tb)
-				task.wait(0.22)
-				totalClaimed = totalClaimed + F.claimVisibleQuestButtonsIn(qs, true)
+				F.fireGuiButton(tb.btn, false)
+				task.wait(0.26)
+				totalClaimed = totalClaimed + F.claimVisibleQuestButtonsIn(qs)
 			end
 
-			-- Close the Quests window cleanly via its red X button if we opened it
+			-- ALWAYS close Quests cleanly if we opened it (never leave Achievements stuck over the screen!)
 			if not wasOpen then
-				local closeBtn = nil
-				pcall(function()
-					for _, d in ipairs(qs:GetDescendants()) do
-						if d:IsA("GuiButton") and F.isGuiTrulyVisible(d) then
-							local dn = d.Name:lower()
-							local _, low = F.collectGuiTextLower(d)
-							if dn:find("close") or dn == "x" or low == "x" or low == "close" then
-								closeBtn = d
-								break
-							end
-						end
-					end
-				end)
-				if closeBtn then
-					F.fireGuiButton(closeBtn)
-				elseif hudBtn then
-					F.fireGuiButton(hudBtn)
-				end
+				F.closeQuestsWindow(qs, hudBtn)
 			end
+		end
+
+		-- If badge was > 0 and nothing could be claimed, back off 45s so we never spam-flash the Quests panel!
+		if (not forceOpen) and badgeCount > 0 and totalClaimed == 0 then
+			ST.questBackoffUntil = os.clock() + 45
 		end
 	end
 
 	if totalClaimed > 0 then
+		ST.questBackoffUntil = 0
 		F.logRoundEvent("quests_claimed", { count = totalClaimed })
 		F.N("Quests", ("Auto-claimed %d quest reward%s!"):format(totalClaimed, totalClaimed == 1 and "" or "s"))
 	end
@@ -3262,6 +3558,22 @@ function F.scorePerkCard(rawText)
 	return best
 end
 
+function F.isNoPerkPickWaiting()
+	local waitingNone = false
+	pcall(function()
+		for _, d in ipairs(MS:GetDescendants()) do
+			if d:IsA("TextLabel") and d.Visible and F.isGuiTrulyVisible(d) then
+				local low = (d.Text or ""):lower()
+				if low:find("no pick waiting") or low:find("level up!") then
+					waitingNone = true
+					break
+				end
+			end
+		end
+	end)
+	return waitingNone
+end
+
 function F.findPerkHudButton()
 	local top = MS:FindFirstChild("HudScreen") and MS.HudScreen:FindFirstChild("Top")
 	if not top then
@@ -3274,23 +3586,44 @@ function F.findPerkHudButton()
 			local isKnownOther = nLow:find("stat") or nLow:find("playtime") or nLow:find("gift")
 				or nLow:find("wheel") or nLow:find("spin") or nLow:find("setting") or nLow:find("shop") or nLow:find("store")
 			if not isKnownOther then
-				local badge = ch:FindFirstChild("Badge")
-				local cntLbl = badge and (badge:FindFirstChild("Count") or badge:FindFirstChildWhichIsA("TextLabel"))
-				if not cntLbl then
+				-- CRITICAL CHECK 1: Reject locked milestone icons showing "Lv 30", "Lv 45", etc.!
+				local _, btnLow = F.collectGuiTextLower(ch)
+				local isLockedText = (btnLow:find("lv") ~= nil) or (btnLow:find("level") ~= nil) or (btnLow:find("lock") ~= nil)
+				-- CRITICAL CHECK 2: Reject if any visible Lock / Padlock icon exists inside the button!
+				local hasVisibleLock = false
+				if not isLockedText then
 					for _, d in ipairs(ch:GetDescendants()) do
-						if d:IsA("TextLabel") and F.isGuiTrulyVisible(d) and (d.Text or ""):match("^%d+$") then
-							cntLbl = d
+						local dn = d.Name:lower()
+						if (dn:find("lock") or dn:find("padlock")) and d:IsA("GuiObject") and d.Visible and F.isVisibleWithin(d, ch) then
+							hasVisibleLock = true
 							break
 						end
 					end
 				end
-				if cntLbl and F.isGuiTrulyVisible(cntLbl) then
-					local n = tonumber((cntLbl.Text or ""):match("%d+")) or 0
-					if n > 0 and (nLow:find("perk") or nLow:find("card") or nLow:find("abil") or nLow:find("skill") or nLow:find("power") or not bestBtn) then
-						bestBtn = ch
-						bestCount = n
-						if nLow:find("perk") or nLow:find("card") or nLow:find("abil") then
-							break
+
+				if not isLockedText and not hasVisibleLock then
+					-- CRITICAL CHECK 3: Only read a PURE-DIGITS pending count from a genuinely visible Badge (1..20)!
+					local cntLbl = nil
+					local badge = ch:FindFirstChild("Badge")
+					if badge and F.isGuiTrulyVisible(badge) then
+						cntLbl = badge:FindFirstChild("Count") or badge:FindFirstChildWhichIsA("TextLabel")
+					else
+						for _, d in ipairs(ch:GetDescendants()) do
+							if d:IsA("TextLabel") and F.isGuiTrulyVisible(d) and (d.Text or ""):match("^%s*%d+%s*$") then
+								cntLbl = d
+								break
+							end
+						end
+					end
+					if cntLbl and F.isGuiTrulyVisible(cntLbl) then
+						local pureNum = (cntLbl.Text or ""):match("^%s*(%d+)%s*$")
+						local n = pureNum and tonumber(pureNum) or 0
+						if n >= 1 and n <= 20 and (nLow:find("perk") or nLow:find("card") or nLow:find("abil") or nLow:find("skill") or nLow:find("power") or not bestBtn) then
+							bestBtn = ch
+							bestCount = n
+							if nLow:find("perk") or nLow:find("card") or nLow:find("abil") then
+								break
+							end
 						end
 					end
 				end
@@ -3301,14 +3634,14 @@ function F.findPerkHudButton()
 end
 
 function F.findVisiblePerkCards()
-	-- Look for the 3-card chooser screen (contains a visible "Later" button OR multiple cards labeled Passive/Active/Exotic/Secret)
+	-- Look for the 3-card chooser screen (contains a visible "Later" button AND cards labeled Passive/Active/Exotic/Secret)
 	local cards = {}
 	local laterBtn = nil
 	pcall(function()
 		for _, d in ipairs(MS:GetDescendants()) do
-			if d:IsA("GuiButton") and F.isGuiTrulyVisible(d) and d.AbsoluteSize.X >= 60 and d.AbsoluteSize.Y >= 40 then
+			if d:IsA("GuiButton") and F.isGuiTrulyVisible(d) and d.AbsoluteSize.X >= 60 and d.AbsoluteSize.Y >= 34 then
 				local raw, low = F.collectGuiTextLower(d)
-				if low == "later" or low:find("^q%s*|%s*later") or low:find("later") and d.AbsoluteSize.Y < 90 then
+				if low == "later" or low:find("^q%s*|%s*later") or (low:find("later") and d.AbsoluteSize.Y < 95) then
 					laterBtn = d
 				elseif d.AbsoluteSize.X >= 110 and d.AbsoluteSize.Y >= 140 then
 					local looksLikeCard = low:find("passive") or low:find("active") or low:find("exotic")
@@ -3323,17 +3656,49 @@ function F.findVisiblePerkCards()
 	return cards, laterBtn
 end
 
+function F.closePerkScreen(laterBtn)
+	if not laterBtn or not laterBtn.Parent then
+		_, laterBtn = F.findVisiblePerkCards()
+	end
+	if laterBtn and laterBtn.Parent then
+		F.fireGuiButton(laterBtn, false)
+		task.wait(0.18)
+		local rem = F.findVisiblePerkCards()
+		if #rem > 0 then
+			F.fireGuiButton(laterBtn, true)
+			task.wait(0.18)
+		end
+	end
+	return #F.findVisiblePerkCards() == 0
+end
+
 function F.checkAndPickBestPerk()
 	if not OPT.autoPickPerks or ST.perkPickerBusy or ST.isFleeingState then
 		return false
 	end
 	local now = os.clock()
+	local curLvl = F.getCurrentLevelNum()
+
+	-- Safety net: if Perk card preview is open on screen with "No pick waiting - level up!", close it IMMEDIATELY via "Later"!
+	local cards, laterBtn = F.findVisiblePerkCards()
+	if #cards > 0 and F.isNoPerkPickWaiting() then
+		ST.perkPickerBusy = true
+		F.closePerkScreen(laterBtn)
+		ST.perkLockedAtLevel = curLvl
+		ST.perkLockedUntil = os.clock() + 12.0
+		ST.perkPickerBusy = false
+		return false
+	end
+
+	-- Don't re-try while locked at the same level
+	if curLvl == ST.perkLockedAtLevel and now < ST.perkLockedUntil and #cards == 0 then
+		return false
+	end
 	if (now - ST.lastPerkCheckT) < 1.2 then
 		return false
 	end
 	ST.lastPerkCheckT = now
 
-	local cards = F.findVisiblePerkCards()
 	local openedByUs = false
 	if #cards == 0 then
 		local hudBtn, pending = F.findPerkHudButton()
@@ -3341,38 +3706,66 @@ function F.checkAndPickBestPerk()
 			return false
 		end
 		ST.perkPickerBusy = true
-		F.fireGuiButton(hudBtn)
+		F.fireGuiButton(hudBtn, false)
 		openedByUs = true
 		task.wait(0.32)
-		cards = F.findVisiblePerkCards()
+		cards, laterBtn = F.findVisiblePerkCards()
 	else
 		ST.perkPickerBusy = true
 	end
 
 	if #cards > 0 then
+		if F.isNoPerkPickWaiting() then
+			F.closePerkScreen(laterBtn)
+			ST.perkLockedAtLevel = curLvl
+			ST.perkLockedUntil = os.clock() + 15.0
+			ST.perkPickerBusy = false
+			return false
+		end
+
 		table.sort(cards, function(a, b)
 			return a.score > b.score
 		end)
 		local best = cards[1]
-		local okClick = F.fireGuiButton(best.btn)
-		if okClick then
-			ST.lastPerkCheckT = os.clock() + 2.4
-			ST.perksPickedCount = ST.perksPickedCount + 1
-			ST.lastPerkPickedName = best.raw:sub(1, 36)
-			F.logRoundEvent("perk_picked", {
-				card = best.raw:sub(1, 64),
-				score = best.score,
-				options = #cards,
-			})
-			F.N("Perk Picked", best.raw:sub(1, 48))
+		local beforeSig = best.raw
+		F.fireGuiButton(best.btn, false)
+		task.wait(0.30)
+
+		-- Verify whether the pick was ACTUALLY accepted (cards closed OR refreshed to a new roll, and no "No pick waiting" error!)
+		local afterCards, afterLater = F.findVisiblePerkCards()
+		local stillSameCard = false
+		for _, c in ipairs(afterCards) do
+			if c.raw == beforeSig then
+				stillSameCard = true
+				break
+			end
 		end
+
+		if F.isNoPerkPickWaiting() or (#afterCards > 0 and stillSameCard) then
+			-- Server rejected pick (locked preview) -> dismiss immediately with Later & back off until next level!
+			F.closePerkScreen(afterLater or laterBtn)
+			ST.perkLockedAtLevel = curLvl
+			ST.perkLockedUntil = os.clock() + 15.0
+			ST.perkPickerBusy = false
+			return false
+		end
+
+		ST.lastPerkCheckT = os.clock() + 1.5
+		ST.perkLockedAtLevel = -1
+		ST.perksPickedCount = ST.perksPickedCount + 1
+		ST.lastPerkPickedName = best.raw:sub(1, 36)
+		F.logRoundEvent("perk_picked", {
+			card = best.raw:sub(1, 64),
+			score = best.score,
+			options = #cards,
+		})
+		F.N("Perk Picked", best.raw:sub(1, 48))
 		ST.perkPickerBusy = false
-		return okClick
+		return true
 	end
 
 	if openedByUs then
-		-- Nothing matched as cards; give UI a moment before checking again
-		ST.lastPerkCheckT = os.clock() + 2.5
+		ST.lastPerkCheckT = os.clock() + 3.0
 	end
 	ST.perkPickerBusy = false
 	return false
@@ -3589,6 +3982,376 @@ function F.readKillerNameFromUI()
 	return ok and found or nil
 end
 
+
+-- =========================================================
+-- PURE-LUAU RFC-1951 DEFLATE + CRC32 + PKZIP TELEMETRY ARCHIVER (MergeIO_Logs.zip)
+-- Compresses MergeIO_Logs/*.json (~70%+ size reduction) into a standard .zip file with 0ms stutter!
+-- =========================================================
+local ZIP_BYTE_CHAR = {}
+for b = 0, 255 do
+	ZIP_BYTE_CHAR[b] = string.char(b)
+end
+
+local ZIP_CRC_TABLE = {}
+for i = 0, 255 do
+	local c = i
+	for _ = 1, 8 do
+		if bit32.band(c, 1) ~= 0 then
+			c = bit32.bxor(0xEDB88320, bit32.rshift(c, 1))
+		else
+			c = bit32.rshift(c, 1)
+		end
+	end
+	ZIP_CRC_TABLE[i] = c
+end
+
+local function zipRevBits(val, nbits)
+	local r = 0
+	for _ = 1, nbits do
+		r = bit32.bor(bit32.lshift(r, 1), bit32.band(val, 1))
+		val = bit32.rshift(val, 1)
+	end
+	return r
+end
+
+local ZIP_LIT_CODE = {}
+local ZIP_LIT_LEN = {}
+for s = 0, 143 do
+	ZIP_LIT_CODE[s], ZIP_LIT_LEN[s] = zipRevBits(0x30 + s, 8), 8
+end
+for s = 144, 255 do
+	ZIP_LIT_CODE[s], ZIP_LIT_LEN[s] = zipRevBits(0x190 + (s - 144), 9), 9
+end
+for s = 256, 279 do
+	ZIP_LIT_CODE[s], ZIP_LIT_LEN[s] = zipRevBits(s - 256, 7), 7
+end
+for s = 280, 287 do
+	ZIP_LIT_CODE[s], ZIP_LIT_LEN[s] = zipRevBits(0xC0 + (s - 280), 8), 8
+end
+
+local ZIP_LEN_BASE = {
+	3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
+	35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258,
+}
+local ZIP_LEN_EXTRA = {
+	0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
+	3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+}
+local ZIP_LEN_SYM = {}
+local ZIP_LEN_EB = {}
+local ZIP_LEN_EV = {}
+for idx = 1, 29 do
+	local base = ZIP_LEN_BASE[idx]
+	local eb = ZIP_LEN_EXTRA[idx]
+	local span = (idx == 29) and 1 or bit32.lshift(1, eb)
+	for off = 0, span - 1 do
+		local l = base + off
+		if l <= 258 then
+			ZIP_LEN_SYM[l] = 256 + idx
+			ZIP_LEN_EB[l] = eb
+			ZIP_LEN_EV[l] = off
+		end
+	end
+end
+
+local ZIP_DIST_BASE = {
+	1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
+	257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+}
+local ZIP_DIST_EXTRA = {
+	0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
+	7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13,
+}
+local ZIP_DIST_CODE_REV = {}
+for i = 1, 30 do
+	ZIP_DIST_CODE_REV[i] = zipRevBits(i - 1, 5)
+end
+
+local function zipU16(v)
+	return ZIP_BYTE_CHAR[bit32.band(v, 0xFF)] .. ZIP_BYTE_CHAR[bit32.band(bit32.rshift(v, 8), 0xFF)]
+end
+
+local function zipU32(v)
+	return ZIP_BYTE_CHAR[bit32.band(v, 0xFF)]
+		.. ZIP_BYTE_CHAR[bit32.band(bit32.rshift(v, 8), 0xFF)]
+		.. ZIP_BYTE_CHAR[bit32.band(bit32.rshift(v, 16), 0xFF)]
+		.. ZIP_BYTE_CHAR[bit32.band(bit32.rshift(v, 24), 0xFF)]
+end
+
+function F.crc32(str, yieldAsync)
+	local crc = 0xFFFFFFFF
+	local n = #str
+	local sbyte = string.byte
+	local bxor, band, rshift = bit32.bxor, bit32.band, bit32.rshift
+	local tbl = ZIP_CRC_TABLE
+	for i = 1, n do
+		local b = sbyte(str, i)
+		crc = bxor(tbl[band(bxor(crc, b), 0xFF)], rshift(crc, 8))
+		if yieldAsync and (i % 49152) == 0 then
+			task.wait()
+		end
+	end
+	return bxor(crc, 0xFFFFFFFF)
+end
+
+function F.deflateFixed(str, yieldAsync)
+	local n = #str
+	local sbyte = string.byte
+	local bor, band, bxor, lshift, rshift = bit32.bor, bit32.band, bit32.bxor, bit32.lshift, bit32.rshift
+	local bchar = ZIP_BYTE_CHAR
+	local litCode, litLen = ZIP_LIT_CODE, ZIP_LIT_LEN
+	local lenSym, lenEB, lenEV = ZIP_LEN_SYM, ZIP_LEN_EB, ZIP_LEN_EV
+	local distBase, distExtra, distRev = ZIP_DIST_BASE, ZIP_DIST_EXTRA, ZIP_DIST_CODE_REV
+
+	local out = {}
+	local outN = 0
+	local bitbuf = 0
+	local bitcnt = 0
+
+	local function putBits(val, nbits)
+		bitbuf = bor(bitbuf, lshift(val, bitcnt))
+		bitcnt = bitcnt + nbits
+		while bitcnt >= 8 do
+			outN = outN + 1
+			out[outN] = bchar[band(bitbuf, 0xFF)]
+			bitbuf = rshift(bitbuf, 8)
+			bitcnt = bitcnt - 8
+		end
+	end
+
+	-- BFINAL=1, BTYPE=01 (Fixed Huffman) -> 0b011 = 3
+	putBits(3, 3)
+
+	local head = {}
+	local i = 1
+	local limit = n - 2
+	local nextYield = 24576
+
+	while i <= n do
+		local bestLen = 0
+		local bestDist = 0
+		if i <= limit then
+			local b0, b1, b2 = sbyte(str, i, i + 2)
+			local h = band(bxor(bxor(lshift(b0, 10), lshift(b1, 5)), b2), 0x7FFF)
+			local prev = head[h]
+			head[h] = i
+			if prev then
+				local dist = i - prev
+				if dist >= 1 and dist <= 32768 then
+					local p0, p1, p2 = sbyte(str, prev, prev + 2)
+					if p0 == b0 and p1 == b1 and p2 == b2 then
+						local maxL = n - i + 1
+						if maxL > 258 then
+							maxL = 258
+						end
+						local ml = 3
+						while ml < maxL and sbyte(str, prev + ml) == sbyte(str, i + ml) do
+							ml = ml + 1
+						end
+						bestLen = ml
+						bestDist = dist
+					end
+				end
+			end
+		end
+
+		if bestLen >= 3 then
+			local sym = lenSym[bestLen]
+			putBits(litCode[sym], litLen[sym])
+			local eb = lenEB[bestLen]
+			if eb > 0 then
+				putBits(lenEV[bestLen], eb)
+			end
+			-- Binary search over 30 distance buckets (1-indexed)
+			local lo, hi = 1, 30
+			while lo < hi do
+				local mid = rshift(lo + hi + 1, 1)
+				if distBase[mid] <= bestDist then
+					lo = mid
+				else
+					hi = mid - 1
+				end
+			end
+			putBits(distRev[lo], 5)
+			local deb = distExtra[lo]
+			if deb > 0 then
+				putBits(bestDist - distBase[lo], deb)
+			end
+			if i + 1 <= limit then
+				local c0, c1, c2 = sbyte(str, i + 1, i + 3)
+				if c2 then
+					head[band(bxor(bxor(lshift(c0, 10), lshift(c1, 5)), c2), 0x7FFF)] = i + 1
+				end
+			end
+			i = i + bestLen
+		else
+			local lit = sbyte(str, i)
+			putBits(litCode[lit], litLen[lit])
+			i = i + 1
+		end
+
+		if yieldAsync and i >= nextYield then
+			nextYield = i + 24576
+			task.wait()
+		end
+	end
+
+	-- End-of-block symbol 256
+	putBits(litCode[256], litLen[256])
+	if bitcnt > 0 then
+		outN = outN + 1
+		out[outN] = bchar[band(bitbuf, 0xFF)]
+	end
+	return table.concat(out)
+end
+
+function F.buildZipArchive(entries, yieldAsync)
+	local dt = os.date("*t")
+	local dosTime = 0
+	local dosDate = 0
+	if type(dt) == "table" then
+		dosTime = bit32.bor(
+			bit32.lshift(dt.hour or 0, 11),
+			bit32.lshift(dt.min or 0, 5),
+			math.floor((dt.sec or 0) / 2)
+		)
+		local yr = math.max(0, (dt.year or 2026) - 1980)
+		dosDate = bit32.bor(
+			bit32.lshift(yr, 9),
+			bit32.lshift(dt.month or 1, 5),
+			dt.day or 1
+		)
+	end
+
+	local localParts = {}
+	local centralParts = {}
+	local offset = 0
+
+	for _, ent in ipairs(entries) do
+		local name = ent.name
+		local raw = ent.data or ""
+		local rawLen = #raw
+		local crc = F.crc32(raw, yieldAsync)
+
+		local method = 0
+		local payload = raw
+		if rawLen >= 64 then
+			local okDef, comp = pcall(F.deflateFixed, raw, yieldAsync)
+			if okDef and type(comp) == "string" and #comp < rawLen then
+				method = 8
+				payload = comp
+			end
+		end
+		local compLen = #payload
+
+		local lfh = "PK"
+			.. zipU16(20) .. zipU16(0) .. zipU16(method)
+			.. zipU16(dosTime) .. zipU16(dosDate)
+			.. zipU32(crc) .. zipU32(compLen) .. zipU32(rawLen)
+			.. zipU16(#name) .. zipU16(0)
+			.. name
+
+		localParts[#localParts + 1] = lfh
+		localParts[#localParts + 1] = payload
+
+		local cdh = "PK"
+			.. zipU16(20) .. zipU16(20) .. zipU16(0) .. zipU16(method)
+			.. zipU16(dosTime) .. zipU16(dosDate)
+			.. zipU32(crc) .. zipU32(compLen) .. zipU32(rawLen)
+			.. zipU16(#name) .. zipU16(0) .. zipU16(0)
+			.. zipU16(0) .. zipU16(0) .. zipU32(0) .. zipU32(offset)
+			.. name
+
+		centralParts[#centralParts + 1] = cdh
+		offset = offset + #lfh + compLen
+	end
+
+	local cdStr = table.concat(centralParts)
+	local eocd = "PK"
+		.. zipU16(0) .. zipU16(0)
+		.. zipU16(#entries) .. zipU16(#entries)
+		.. zipU32(#cdStr) .. zipU32(offset)
+		.. zipU16(0)
+
+	return table.concat(localParts) .. cdStr .. eocd
+end
+
+function F.compressTelemetryLogsNow(sync)
+	if not ST.fsSupported then
+		return false, 0, 0
+	end
+	if ST.zipBusy then
+		ST.zipDirty = true
+		return false, ST.lastZipBytes, ST.lastZipRawBytes
+	end
+	ST.zipBusy = true
+	ST.zipDirty = false
+
+	local targetFiles = {
+		CONFIG.LOG_FILE,
+		CONFIG.LIVE_LOG_FILE,
+		CONFIG.VISITED_SERVERS_FILE,
+		CONFIG.HANDOFF_FILE,
+	}
+	local entries = {}
+	local rawTotal = 0
+	for _, path in ipairs(targetFiles) do
+		local okE, exists = pcall(function()
+			return type(isfile) == "function" and isfile(path)
+		end)
+		if okE and exists then
+			local okR, content = pcall(readfile, path)
+			if okR and type(content) == "string" then
+				entries[#entries + 1] = { name = path, data = content }
+				rawTotal = rawTotal + #content
+			end
+		end
+	end
+
+	if #entries == 0 then
+		ST.zipBusy = false
+		return false, 0, 0
+	end
+
+	local yieldAsync = not sync
+	local okZip, zipBytes = pcall(F.buildZipArchive, entries, yieldAsync)
+	local okWrite = false
+	if okZip and type(zipBytes) == "string" and #zipBytes > 22 then
+		okWrite = pcall(writefile, CONFIG.ZIP_FILE, zipBytes)
+		if okWrite then
+			ST.lastZipClock = os.clock()
+			ST.lastZipBytes = #zipBytes
+			ST.lastZipRawBytes = rawTotal
+			local kbZip = math.max(1, math.floor(#zipBytes / 1024 + 0.5))
+			ST.logStatusText = ("Rounds: %d | %s (%dKB)"):format(ST.loggedRoundsCount, CONFIG.ZIP_FILE, kbZip)
+		end
+	end
+
+	ST.zipBusy = false
+	if ST.zipDirty and OPT.autoZipLogs and ST.alive then
+		ST.zipDirty = false
+		task.spawn(F.compressTelemetryLogsNow, false)
+	end
+	return okWrite, ST.lastZipBytes, rawTotal
+end
+
+function F.scheduleTelemetryZip(forceImmediate, sync)
+	if not OPT.autoZipLogs or not ST.fsSupported then
+		return
+	end
+	local now = os.clock()
+	if not forceImmediate and (now - ST.lastZipClock) < CONFIG.ZIP_LIVE_INTERVAL_SEC then
+		return
+	end
+	ST.lastZipClock = now
+	if sync then
+		pcall(F.compressTelemetryLogsNow, true)
+	else
+		task.spawn(F.compressTelemetryLogsNow, false)
+	end
+end
+
+
 function F.loadStoredLogStore()
 	local store = {
 		schemaVersion = "2.0",
@@ -3642,6 +4405,7 @@ function F.persistLogStore(store)
 
 	if okSave then
 		ST.logStatusText = ("Rounds: %d | Saved to %s"):format(ST.loggedRoundsCount, CONFIG.LOG_FILE)
+		F.scheduleTelemetryZip(true, false)
 		return true
 	else
 		ST.logStatusText = ("Rounds: %d (write err — use Copy JSON)"):format(ST.loggedRoundsCount)
@@ -3793,6 +4557,7 @@ function F.flushLiveTelemetry(force)
 	end)
 	if okW then
 		ST.liveFileReady = true
+		F.scheduleTelemetryZip(false, false)
 	end
 end
 
@@ -6802,11 +7567,18 @@ function F.stepSteer()
 		ST.fastPursuerStartT = 0
 		ST.relentlessChaseStartT = 0
 		ST.prevMySegCount = 0
+		ST.wasInLobby = true
 		-- Overnight AFK: automatically dismiss popups & walk through the Play portal!
 		F.stepLobbyAutoEnter()
 		return
 	end
 	ST.lobbyNearPortalSince = 0
+	if ST.wasInLobby then
+		ST.wasInLobby = false
+		if OPT.autoMinimizeMenu then
+			task.delay(0.4, F.minimizeScriptMenu)
+		end
+	end
 
 	local now = os.clock()
 	local mp = me.Position
@@ -6887,6 +7659,11 @@ function F.stepSteer()
 
 	if (OPT.godOn or OPT.godFarm) and inDanger then
 		ST.antiCircleUntil = 0
+		-- Pause active target stall watchdog while dodging a predator so Dice/Gifts aren't falsely blacklisted!
+		if ST.lockPart then
+			ST.lockLastProgressT = now
+			ST.lockStartT = ST.lockStartT + 0.02
+		end
 		local evadeTag
 		dir, evadeTag = F.pickBestEscapeDirRollout(me, myStableSz, threatSnakes, threatHeads, arena)
 		if OPT.godFarm then
@@ -7193,6 +7970,14 @@ m3:CreateToggle({
 	Callback = function(on)
 		OPT.autoEnterPortal = on
 		F.logUserAction("toggle_auto_enter_portal", { enabled = on })
+	end,
+})
+m3:CreateToggle({
+	Name = "Auto-minimize script menu after portal / hop (Overnight AFK)",
+	Default = true,
+	Callback = function(on)
+		OPT.autoMinimizeMenu = on
+		F.logUserAction("toggle_auto_minimize_menu", { enabled = on })
 	end,
 })
 m3:CreateToggle({
@@ -7883,6 +8668,26 @@ logSec:CreateToggle({
 		OPT.liveTelemetry = on
 	end,
 })
+logSec:CreateToggle({
+	Name = "Auto-compress logs to " .. CONFIG.ZIP_FILE .. " (ON by default)",
+	Default = true,
+	Callback = function(on)
+		OPT.autoZipLogs = on
+	end,
+})
+logSec:CreateButton({
+	Name = "Compress " .. CONFIG.ZIP_FILE .. " now",
+	Callback = function()
+		F.flushLiveTelemetry(true)
+		local ok, zBytes, rBytes = F.compressTelemetryLogsNow(true)
+		if ok then
+			local pct = rBytes > 0 and math.floor((1 - zBytes / rBytes) * 100 + 0.5) or 0
+			F.N("Telemetry ZIP", ("Saved %s (%dKB, -%d%%)"):format(CONFIG.ZIP_FILE, math.max(1, math.floor(zBytes / 1024 + 0.5)), pct))
+		else
+			F.N("Telemetry ZIP", "No telemetry files found to zip yet")
+		end
+	end,
+})
 logSec:CreateButton({
 	Name = "Copy live_round.json (current round stream)",
 	Callback = function()
@@ -8100,6 +8905,7 @@ genv.MERGE_CLEANUP = function()
 		ST.steerConn = nil
 	end
 	F.flushLiveTelemetry(true)
+	pcall(F.scheduleTelemetryZip, true, true)
 	if ST.pickupAddedConn then
 		ST.pickupAddedConn:Disconnect()
 		ST.pickupAddedConn = nil
@@ -8155,11 +8961,15 @@ do
 		if handoff.hopAwayFromGiants ~= nil then OPT.hopAwayFromGiants = handoff.hopAwayFromGiants end
 		if handoff.serverHunter ~= nil then OPT.serverHunter = handoff.serverHunter end
 		if handoff.autoEnterPortal ~= nil then OPT.autoEnterPortal = handoff.autoEnterPortal end
+		if handoff.autoMinimizeMenu ~= nil then OPT.autoMinimizeMenu = handoff.autoMinimizeMenu end
 		if handoff.autoClaimQuests ~= nil then OPT.autoClaimQuests = handoff.autoClaimQuests end
 		if handoff.antiAfk ~= nil then OPT.antiAfk = handoff.antiAfk end
 		if handoff.godFarm ~= nil then
 			OPT.godFarm = handoff.godFarm
 			genv.MERGE_INF = OPT.godFarm
+		end
+		if OPT.autoMinimizeMenu then
+			task.delay(0.6, F.minimizeScriptMenu)
 		end
 		SN:Notify({
 			Title = "Merge.io v" .. CONFIG.SCRIPT_VERSION,
@@ -8170,5 +8980,6 @@ do
 		})
 	else
 		SN:Notify({ Title = "Merge.io", Content = "Custom build v" .. CONFIG.SCRIPT_VERSION .. " loaded", Duration = 3 })
+		task.delay(3, function() if ST.alive and OPT.autoZipLogs then pcall(F.compressTelemetryLogsNow, false) end end)
 	end
 end
