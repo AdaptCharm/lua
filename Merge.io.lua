@@ -1,4 +1,4 @@
--- Merge.io — Standalone Merged Script (v18.0 — Fixed Clamp Crash + Exact Cube Value Gate + Exponential Backoff on Bugged Dice + Clean [USER] Tagging)
+-- Merge.io — Standalone Merged Script (v19.0 — Death-Proof Emergency Bailout + Smart Server Hunter + Qd Suffix & Live ValCache + Unbreakable 2x Juke)
 -- Replaces Skyline Network Loader + Loader Core + Merge.io.lua
 -- Load via: loadstring(game:HttpGet("https://raw.githubusercontent.com/AdaptCharm/lua/main/Merge.io.lua?t=" .. os.time()))()
 
@@ -6,10 +6,13 @@ local CONFIG = {
 	GAME_ID = 10780713236, -- Merge.io Universe/GameId
 	ENFORCE_GAME_ID = true,
 	UI_LIB_URL = "https://gitlab.com/skyline-network-team/skyline-network/-/raw/main/Skyline%20Network/Skyline%20Network%20UI.luau?ref_type=heads",
-	SCRIPT_VERSION = "18.0",
+	SCRIPT_VERSION = "19.0",
 	LOG_FOLDER = "MergeIO_Logs",
 	LOG_FILE = "MergeIO_Logs/rounds.json",
 	LIVE_LOG_FILE = "MergeIO_Logs/live_round.json",
+	VISITED_SERVERS_FILE = "MergeIO_Logs/visited_servers.json",
+	HANDOFF_FILE = "MergeIO_Logs/handoff.json",
+	GITHUB_RAW_URL = "https://raw.githubusercontent.com/AdaptCharm/lua/main/Merge.io.lua",
 	LIVE_FLUSH_SEC = 0.75,
 	MAX_STORED_ROUNDS = 40,
 	REPLAY_BUFFER_LEN = 60, -- 60 samples @ 0.25s = last 15 seconds before death
@@ -155,17 +158,33 @@ local SUFFIX = {
 	ud = 1e36,
 	dd = 1e39,
 	td = 1e42,
+	qd = 1e45,
 	qad = 1e45,
 	qtd = 1e45,
 	qid = 1e48,
+	qnd = 1e48,
+	qud = 1e48,
 	sxd = 1e51,
+	sd = 1e51,
 	spd = 1e54,
+	sed = 1e54,
 	ocd = 1e57,
+	od = 1e57,
 	nod = 1e60,
+	nd = 1e60,
 	vg = 1e63,
+	v = 1e63,
 	uvg = 1e66,
 	dvg = 1e69,
 	tvg = 1e72,
+	qavg = 1e75,
+	qvg = 1e75,
+	qivg = 1e78,
+	sxvg = 1e81,
+	spvg = 1e84,
+	ocvg = 1e87,
+	novg = 1e90,
+	tg = 1e93,
 }
 C.valCache = setmetatable({}, { __mode = "k" })
 
@@ -196,7 +215,21 @@ function F.formatShort(n)
 	if not n or n ~= n then
 		return "?"
 	end
-	if n >= 1e72 then
+	if n >= 1e93 then
+		return ("%.1fTg"):format(n / 1e93)
+	elseif n >= 1e90 then
+		return ("%.1fNovg"):format(n / 1e90)
+	elseif n >= 1e87 then
+		return ("%.1fOcvg"):format(n / 1e87)
+	elseif n >= 1e84 then
+		return ("%.1fSpvg"):format(n / 1e84)
+	elseif n >= 1e81 then
+		return ("%.1fSxvg"):format(n / 1e81)
+	elseif n >= 1e78 then
+		return ("%.1fQivg"):format(n / 1e78)
+	elseif n >= 1e75 then
+		return ("%.1fQavg"):format(n / 1e75)
+	elseif n >= 1e72 then
 		return ("%.1fTvg"):format(n / 1e72)
 	elseif n >= 1e69 then
 		return ("%.1fDvg"):format(n / 1e69)
@@ -293,6 +326,7 @@ end
 
 function F.readExactCubeValue(part, checkModelFallback)
 	local sx = part.Size.X
+	local now = os.clock()
 	local cached = C.valCache[part]
 	if cached then
 		if cached.lbl and cached.lbl.Parent then
@@ -300,12 +334,17 @@ function F.readExactCubeValue(part, checkModelFallback)
 			if txt ~= cached.lastTxt then
 				cached.lastTxt = txt
 				cached.val = F.parseValueText(txt)
+				cached.checkedAt = now
 			end
 			if cached.val then
 				return cached.val
 			end
-		elseif math.abs(cached.sx - sx) < 0.02 then
-			return cached.val
+		else
+			-- Force periodic re-check (0.45s) on capped mega-snakes (Size.X >= 25) or snake heads so Dice doubles NEVER stay stale!
+			local ttl = (checkModelFallback or sx >= 24) and 0.45 or 2.5
+			if math.abs(cached.sx - sx) < 0.02 and (now - (cached.checkedAt or 0)) < ttl then
+				return cached.val
+			end
 		end
 	end
 
@@ -349,8 +388,22 @@ function F.readExactCubeValue(part, checkModelFallback)
 		end
 	end
 
-	C.valCache[part] = { sx = sx, val = val, lbl = lbl, lastTxt = lastTxt }
+	C.valCache[part] = { sx = sx, val = val, lbl = lbl, lastTxt = lastTxt, checkedAt = now }
 	return val
+end
+
+-- Always returns our own exact numeric value (cube label -> HUD "Top Cubes!" fallback so Dice rolls NEVER return nil!)
+function F.getMyExactValue(me)
+	local v = me and F.readExactCubeValue(me, true) or nil
+	if v then
+		ST.lastKnownMyExact = v
+		return v
+	end
+	if C.hudLeaderboardCache and C.hudLeaderboardCache.myValue then
+		ST.lastKnownMyExact = C.hudLeaderboardCache.myValue
+		return C.hudLeaderboardCache.myValue
+	end
+	return ST.lastKnownMyExact
 end
 
 -- =========================================================
@@ -412,10 +465,17 @@ OPT.autoBoostOn, OPT.speedOn = false, false
 
 OPT.targetDice = true -- PRIORITY #1: Immediately target free white Dice (DiceNormal) across the entire map
 OPT.targetGifts = true -- PRIORITY #2: Target small free gifts sorted rarest -> least rarest (red/epic > blue/rare > common)
-OPT.targetPowerups = true -- PRIORITY #3: Target PowerOrbs (shield, speed, boost, magnet) below Dice & Gifts
+OPT.targetPowerups = false -- PRIORITY #3: PowerOrbs OFF by default (Orb/Ring logged 0/18 collected; toggle ON if needed)
 OPT.smartLeaderboardStrategy = true -- Auto-switch: KING #1 (hunt #2/#3/#4 rivals) <-> CLIMBER #2+ (evade + rapid growth)
 OPT.smartSkipWeakCubes = true -- Automatically skip worthless low-tier floor cubes once huge / #1 (patrol center for Dice & Rare Gifts!)
 OPT.liveTelemetry = true -- Stream real-time current-round telemetry to MergeIO_Logs/live_round.json with [USER]/[BOT] prefixes
+OPT.emergencyBailout = true -- NEVER DIE: Auto-Server-Hop (or instant disconnect fallback) when trapped & about to be killed!
+OPT.bailoutHopGap = 58 -- Trigger pre-cached Server Hop when doomed (0 safe rays) within this gap (studs)
+OPT.bailoutKickGap = 26 -- Last-split-second hard disconnect (LP:Kick) if killer closes inside this gap before teleport finishes
+OPT.bailoutAutoReload = true -- Auto-queue script via queue_on_teleport when hopping servers
+OPT.hopAwayFromGiants = false -- Proactively hop away from any server containing a strictly bigger giant snake
+OPT.serverHunter = false -- Smart Server Hunter: scan servers -> hunt juicy #2/#3 lobbies -> auto-hop when dead/cleared or unsafe
+OPT.hunterDrySec = 40 -- Seconds with no juicy rivals/Dice/Epic+ gifts before Server Hunter hops to a fresh populated server
 OPT.giftRadius = 1600 -- Full-map scan for rare small gifts
 OPT.powerupRadius = 450 -- Detour distance for non-gift PowerOrbs
 OPT.huntSnakes = true -- Hunt & cut edible bots and real players
@@ -461,6 +521,20 @@ ST.lockPickupRoot = nil
 ST.lockTouchStartT = 0
 C.pickupTouchedAt = setmetatable({}, { __mode = "k" }) -- [part/root] = firstTouchClock (NEVER resets on overshoot!)
 C.pickupMissCount = setmetatable({}, { __mode = "k" }) -- [part/root] = consecutive miss count for exponential backoff
+ST.lastKnownMyExact = nil
+ST.bailoutInProgress = false
+ST.bailoutStartedT = 0
+ST.bailoutKicked = false
+ST.bailoutReason = nil
+ST.emergencyZeroSafeStartT = 0
+ST.serverJoinClock = os.clock()
+ST.lastHunterActionT = os.clock()
+ST.lastHunterEvalT = 0
+ST.lastServerFetchT = 0
+ST.serverHunterStatus = "Server: idle"
+ST.teleportFailConn = nil
+C.serverPool = {}
+C.visitedServers = {}
 ST.currentTargetRoot = nil
 ST.currentTargetRivalRank = 0
 ST.bypassSide = 0 -- +1 left, -1 right commitment for shortest-tangent obstacle navigation
@@ -1021,9 +1095,12 @@ function F.isInPlayableArena(pos, mpY)
 	if pos.Y <= -350 then
 		return false, "pooled_underground"
 	end
-	-- Ignore drops still falling high in the sky (wait until near floor height so touch registers cleanly!)
+	-- Ignore drops still falling high in the sky OR far below us when we are still up in spawn (e.g. myY=251)!
 	if pos.Y > math.max(mpY + 16, 24) then
 		return false, "falling_midair"
+	end
+	if (mpY - pos.Y) > 26 then
+		return false, "below_spawn_plane"
 	end
 	if C.trueBounds.valid then
 		local pad = 95
@@ -1189,6 +1266,11 @@ end
 function F.classifyPowerOrb(obj, mpY)
 	if not (obj:IsA("BasePart") or obj:IsA("Model")) then
 		return nil, "not_part_or_model"
+	end
+	local nPreLow = obj.Name:lower()
+	-- Skip ground decorative rings (PowerOrbs.Ring) — not pickups!
+	if nPreLow == "ring" or nPreLow:find("ring") then
+		return nil, "visual_ring_ignored"
 	end
 	local vis = F.inspectPickupVisuals(obj)
 	if not vis or not vis.part then
@@ -1535,13 +1617,15 @@ end
 -- =========================================================
 function F.readHudLeaderboard()
 	local now = os.clock()
-	if (now - C.hudLeaderboardCache.t) < 0.45 then
-		return C.hudLeaderboardCache.myRank, C.hudLeaderboardCache.topNames
+	if (now - C.hudLeaderboardCache.t) < 0.40 then
+		return C.hudLeaderboardCache.myRank, C.hudLeaderboardCache.topNames, C.hudLeaderboardCache.myValue, C.hudLeaderboardCache.topEntries
 	end
 	C.hudLeaderboardCache.t = now
 
 	local myRank = nil
+	local myValue = nil
 	local topNames = {}
+	local topEntries = {}
 
 	pcall(function()
 		local titleLbl = nil
@@ -1559,7 +1643,6 @@ function F.readHudLeaderboard()
 		end
 
 		local boardRoot = titleLbl.Parent
-		-- Climb one level if the title sits in a small header frame
 		if boardRoot and boardRoot.Parent and #boardRoot:GetDescendants() < 12 then
 			boardRoot = boardRoot.Parent
 		end
@@ -1569,7 +1652,8 @@ function F.readHudLeaderboard()
 
 		local myUserLow = LP.Name:lower()
 		local myDispLow = LP.DisplayName:lower()
-		local rows = {}
+		local nameRows = {}
+		local valRows = {}
 
 		for _, desc in ipairs(boardRoot:GetDescendants()) do
 			if desc:IsA("TextLabel") and desc.Visible and desc ~= titleLbl then
@@ -1577,25 +1661,24 @@ function F.readHudLeaderboard()
 				if type(txt) == "string" and txt ~= "" then
 					local clean = txt:gsub("<[^>]+>", ""):match("^%s*(.-)%s*$")
 					local low = clean:lower()
-					-- Ignore pure rank numbers ("1", "2") and pure score values ("19.8Oc", "1.2Oc")
-					if clean ~= "" and not low:find("top cubes") and not low:match("^%d+$") and not F.parseValueText(clean) then
-						rows[#rows + 1] = {
-							y = desc.AbsolutePosition.Y,
-							name = clean,
-							low = low,
-						}
+					if clean ~= "" and not low:find("top cubes") and not low:match("^%d+$") then
+						local parsedVal = F.parseValueText(clean)
+						if parsedVal then
+							valRows[#valRows + 1] = { y = desc.AbsolutePosition.Y, val = parsedVal, raw = clean }
+						else
+							nameRows[#nameRows + 1] = { y = desc.AbsolutePosition.Y, name = clean, low = low }
+						end
 					end
 				end
 			end
 		end
 
-		table.sort(rows, function(a, b)
+		table.sort(nameRows, function(a, b)
 			return a.y < b.y
 		end)
 
-		-- Deduplicate rows at virtually the same Y coordinate
 		local uniqueRows = {}
-		for _, r in ipairs(rows) do
+		for _, r in ipairs(nameRows) do
 			local last = uniqueRows[#uniqueRows]
 			if not last or math.abs(r.y - last.y) > 8 then
 				uniqueRows[#uniqueRows + 1] = r
@@ -1603,23 +1686,37 @@ function F.readHudLeaderboard()
 		end
 
 		for rankIdx, r in ipairs(uniqueRows) do
+			-- Match closest value label on the same Y row (within 14px)
+			local bestVal, bestValTxt, bestDY = nil, nil, 15
+			for _, vr in ipairs(valRows) do
+				local dy = math.abs(vr.y - r.y)
+				if dy < bestDY then
+					bestDY = dy
+					bestVal = vr.val
+					bestValTxt = vr.raw
+				end
+			end
 			topNames[rankIdx] = r.name
+			topEntries[rankIdx] = { rank = rankIdx, name = r.name, val = bestVal, valText = bestValTxt }
 			if r.low == "you" or r.low == myUserLow or r.low == myDispLow then
 				myRank = rankIdx
+				myValue = bestVal
 			end
 		end
 	end)
 
 	C.hudLeaderboardCache.myRank = myRank
+	C.hudLeaderboardCache.myValue = myValue
 	C.hudLeaderboardCache.topNames = topNames
-	return myRank, topNames
+	C.hudLeaderboardCache.topEntries = topEntries
+	return myRank, topNames, myValue, topEntries
 end
 
 -- Assigns live rival rank (2, 3, 4, ...) to every edible snake and selects KING vs CLIMB mode!
 function F.updateLeaderboardStrategy(me, myStableSz, threatHeads, preySnakes)
 	local hudRank, topNames = F.readHudLeaderboard()
 	local mySize = myStableSz or me.Size.X
-	local myExact = F.readExactCubeValue(me, true)
+	local myExact = F.getMyExactValue(me)
 
 	local biggerCount = 0
 	for _, th in ipairs(threatHeads) do
@@ -1669,6 +1766,454 @@ function F.updateLeaderboardStrategy(me, myStableSz, threatHeads, preySnakes)
 	ST.currentStrategyMode = isKing and "KING" or "CLIMB"
 	return isKing, effectiveRank, edibleRivals, topNames
 end
+
+-- =========================================================
+
+-- =========================================================
+-- DEATH-PROOF EMERGENCY BAILOUT & SMART SERVER HUNTER (v19.0)
+-- Pre-caches public servers in background (0ms lag on escape!),
+-- hops immediately when doomed, hard-disconnects (LP:Kick) as last-ms fail-safe,
+-- and supports Smart Server Hunting (hop populated lobbies -> kill #2/#3 -> auto-hop when cleared/unsafe).
+-- =========================================================
+function F.loadVisitedServers()
+	if not ST.fsSupported then
+		return
+	end
+	pcall(function()
+		if type(isfile) == "function" and isfile(CONFIG.VISITED_SERVERS_FILE) then
+			local raw = readfile(CONFIG.VISITED_SERVERS_FILE)
+			local parsed = HttpService:JSONDecode(raw)
+			if type(parsed) == "table" then
+				local nowUnix = os.time()
+				for jid, exp in pairs(parsed) do
+					if type(exp) == "number" and exp > nowUnix then
+						C.visitedServers[tostring(jid)] = exp
+					end
+				end
+			end
+		end
+	end)
+end
+
+function F.markServerVisited(jobId, cooldownSec)
+	if not jobId or jobId == "" then
+		return
+	end
+	C.visitedServers[tostring(jobId)] = os.time() + (cooldownSec or 1200)
+	if not ST.fsSupported then
+		return
+	end
+	pcall(function()
+		if type(isfolder) == "function" and type(makefolder) == "function" then
+			if not isfolder(CONFIG.LOG_FOLDER) then
+				makefolder(CONFIG.LOG_FOLDER)
+			end
+		end
+		writefile(CONFIG.VISITED_SERVERS_FILE, HttpService:JSONEncode(C.visitedServers))
+	end)
+end
+
+function F.saveHandoffState(reason)
+	if not ST.fsSupported then
+		return
+	end
+	pcall(function()
+		if type(isfolder) == "function" and type(makefolder) == "function" then
+			if not isfolder(CONFIG.LOG_FOLDER) then
+				makefolder(CONFIG.LOG_FOLDER)
+			end
+		end
+		writefile(CONFIG.HANDOFF_FILE, HttpService:JSONEncode({
+			savedAt = os.time(),
+			reason = reason or "hop",
+			godFarm = OPT.godFarm,
+			serverHunter = OPT.serverHunter,
+			hopAwayFromGiants = OPT.hopAwayFromGiants,
+			emergencyBailout = OPT.emergencyBailout,
+		}))
+	end)
+end
+
+function F.consumeHandoffState()
+	if not ST.fsSupported then
+		return nil
+	end
+	local out = nil
+	pcall(function()
+		if type(isfile) == "function" and isfile(CONFIG.HANDOFF_FILE) then
+			local raw = readfile(CONFIG.HANDOFF_FILE)
+			local parsed = HttpService:JSONDecode(raw)
+			-- Only honor handoff from the last 90 seconds (fresh teleport!)
+			if type(parsed) == "table" and type(parsed.savedAt) == "number" and (os.time() - parsed.savedAt) <= 90 then
+				out = parsed
+			end
+			writefile(CONFIG.HANDOFF_FILE, "{}")
+		end
+	end)
+	return out
+end
+
+function F.queueSelfOnTeleport()
+	if not OPT.bailoutAutoReload then
+		return false
+	end
+	local qfn = queue_on_teleport
+		or queueonteleport
+		or (syn and syn.queue_on_teleport)
+		or (fluxus and fluxus.queue_on_teleport)
+	if type(qfn) ~= "function" then
+		return false
+	end
+	local loaderCode = ('task.wait(2); assert(loadstring(game:HttpGet("%s?t=" .. os.time())))()'):format(CONFIG.GITHUB_RAW_URL)
+	local ok = pcall(qfn, loaderCode)
+	return ok == true
+end
+
+function F.refreshServerPool(force)
+	local now = os.clock()
+	if not force and (now - ST.lastServerFetchT) < 35 then
+		return #C.serverPool
+	end
+	ST.lastServerFetchT = now
+
+	local ok, res = pcall(function()
+		return HttpService:JSONDecode(
+			game:HttpGet(
+				("https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Desc&limit=100&excludeFullGames=true"):format(
+					game.PlaceId
+				)
+			)
+		)
+	end)
+	if not (ok and res and type(res.data) == "table") then
+		return #C.serverPool
+	end
+
+	local nowUnix = os.time()
+	local fresh = {}
+	local fallback = {}
+	for _, sv in ipairs(res.data) do
+		if type(sv) == "table" and sv.id and sv.id ~= game.JobId and (sv.playing or 0) < (sv.maxPlayers or 1) then
+			local entry = {
+				id = sv.id,
+				playing = sv.playing or 0,
+				maxPlayers = sv.maxPlayers or 20,
+				ping = sv.ping or 999,
+			}
+			local visExp = C.visitedServers[sv.id]
+			if not (visExp and visExp > nowUnix) then
+				fresh[#fresh + 1] = entry
+			else
+				fallback[#fallback + 1] = entry
+			end
+		end
+	end
+
+	-- Sort by high player count (best target density for Server Hunter) & low ping!
+	local function cmpServers(a, b)
+		if a.playing ~= b.playing then
+			return a.playing > b.playing
+		end
+		return a.ping < b.ping
+	end
+	table.sort(fresh, cmpServers)
+	table.sort(fallback, cmpServers)
+
+	C.serverPool = #fresh > 0 and fresh or fallback
+	return #C.serverPool
+end
+
+function F.popBestServer(preferPopulated)
+	if #C.serverPool == 0 then
+		return nil
+	end
+	local pickIdx
+	if preferPopulated then
+		-- Pick randomly among top 5 most populated unvisited servers to avoid colliding with same server
+		pickIdx = math.random(1, math.min(5, #C.serverPool))
+	else
+		-- Emergency bailout: pick a server with comfortable headroom and low ping
+		pickIdx = math.random(1, math.min(10, #C.serverPool))
+	end
+	local sv = table.remove(C.serverPool, pickIdx)
+	return sv
+end
+
+function F.hardDisconnectNow(reasonMsg)
+	if ST.bailoutKicked then
+		return
+	end
+	ST.bailoutKicked = true
+	pcall(Ctl.force, nil)
+	pcall(Ctl.press, "boost", false)
+	pcall(F.appendLiveLine, {
+		kind = "event",
+		type = "emergency_disconnect",
+		reason = tostring(reasonMsg or "doomed"),
+	}, false, nil, true)
+	pcall(F.finalizeAndSaveRound, "emergency_disconnect", true)
+	pcall(F.flushLiveTelemetry, true)
+	pcall(function()
+		LP:Kick("Merge.io Emergency Escape (Size Saved): " .. tostring(reasonMsg or "threat too close"))
+	end)
+end
+
+-- Executes instant Server Hop (from pre-cached pool) with instant LP:Kick fallback if no server or teleport errors!
+function F.executeServerHopOrDisconnect(reason, preferPopulated, allowKickFallback)
+	if ST.bailoutInProgress then
+		return
+	end
+	ST.bailoutInProgress = true
+	ST.bailoutStartedT = os.clock()
+	ST.bailoutReason = reason
+
+	F.markServerVisited(game.JobId, 1200)
+	F.saveHandoffState(reason)
+	F.queueSelfOnTeleport()
+
+	pcall(F.appendLiveLine, {
+		kind = "event",
+		type = "server_hop_triggered",
+		reason = tostring(reason),
+		cachedServers = #C.serverPool,
+		rank = ST.currentLeaderboardRank,
+	}, false, nil, true)
+
+	local sv = F.popBestServer(preferPopulated)
+	if not sv then
+		if allowKickFallback then
+			F.hardDisconnectNow(reason .. " (no cached servers)")
+		else
+			ST.bailoutInProgress = false
+			F.N("Server Hunter", "No servers cached yet — refreshing...")
+			task.spawn(F.refreshServerPool, true)
+		end
+		return
+	end
+
+	F.markServerVisited(sv.id, 600)
+	F.N("Server Escape", ("Hopping (%s) -> %d/%d players"):format(tostring(reason), sv.playing, sv.maxPlayers))
+
+	local okTp, errTp = pcall(function()
+		TeleportService:TeleportToPlaceInstance(game.PlaceId, sv.id, LP)
+	end)
+	if not okTp then
+		if allowKickFallback then
+			F.hardDisconnectNow(reason .. " (tp error: " .. tostring(errTp):sub(1, 50) .. ")")
+		else
+			ST.bailoutInProgress = false
+		end
+	end
+end
+
+function F.installTeleportFailSafe()
+	if ST.teleportFailConn then
+		return
+	end
+	ST.teleportFailConn = TeleportService.TeleportInitFailed:Connect(function(player, result, errMsg)
+		if player ~= LP then
+			return
+		end
+		if ST.bailoutInProgress then
+			local nextSv = F.popBestServer(false)
+			if nextSv then
+				pcall(function()
+					TeleportService:TeleportToPlaceInstance(game.PlaceId, nextSv.id, LP)
+				end)
+			elseif OPT.emergencyBailout and ST.isFleeingState then
+				F.hardDisconnectNow("teleport_failed: " .. tostring(result))
+			else
+				ST.bailoutInProgress = false
+			end
+		end
+	end)
+end
+
+-- Runs every frame while fleeing: if truly doomed / out of options, hops instantly — and kicks before death if killer closes during teleport!
+function F.checkEmergencyBailout(me, myStableSz, evadeTag, closestGap, threatHeads)
+	if not OPT.emergencyBailout then
+		ST.emergencyZeroSafeStartT = 0
+		return false
+	end
+
+	local now = os.clock()
+	-- Find the most dangerous closing threat right now
+	local worstGap = closestGap or 1e9
+	local worstEffGap = 1e9
+	local worstSpd = 0
+	local worstClosing = 0
+	local fasterKiller = false
+
+	for _, th in ipairs(threatHeads) do
+		if th.gap < worstGap then
+			worstGap = th.gap
+		end
+		if th.effGap < worstEffGap then
+			worstEffGap = th.effGap
+		end
+		if th.gap < 150 and th.closing > worstClosing then
+			worstClosing = th.closing
+			worstSpd = th.spd
+		end
+		if th.gap < 140 and th.spd > ST.mySpeed * 1.22 and th.closing > 28 then
+			fasterKiller = true
+		end
+	end
+
+	-- STAGE 2 (SPLIT-SECOND HARD DISCONNECT FAIL-SAFE):
+	-- If teleport is already pending (or killer is literally 0.2s away from biting us), disconnect IMMEDIATELY so we NEVER die!
+	local imminentKill = (worstGap <= OPT.bailoutKickGap and worstClosing > 10)
+		or (worstGap <= 18)
+		or (worstEffGap <= -8 and worstGap <= 42 and fasterKiller)
+		or (ST.lastNeckGap <= 8 and C.lastRolloutDiag.safe == 0)
+
+	if imminentKill then
+		local valTxt = ST.lastKnownMyExact and F.formatShort(ST.lastKnownMyExact) or ("sz " .. F.round1(myStableSz))
+		F.hardDisconnectNow(("imminent kill (gap=%.0f, eff=%.0f, spd=%.0f, %s)"):format(worstGap, worstEffGap, worstSpd, valTxt))
+		return true
+	end
+
+	-- Track how long we have had 0 safe escape rays
+	if evadeTag == "EMERGENCY" and C.lastRolloutDiag.safe == 0 then
+		if ST.emergencyZeroSafeStartT == 0 then
+			ST.emergencyZeroSafeStartT = now
+		end
+	else
+		ST.emergencyZeroSafeStartT = 0
+	end
+
+	if ST.bailoutInProgress then
+		-- If teleport has been stuck > 4.5s while still in danger, try next server or disconnect
+		if (now - ST.bailoutStartedT) > 4.5 and worstGap < 75 then
+			F.hardDisconnectNow("teleport_timeout_in_danger")
+		end
+		return true
+	end
+
+	-- STAGE 1 (OUT OF OPTIONS -> INSTANT PRE-CACHED SERVER HOP):
+	local zeroSafeDur = ST.emergencyZeroSafeStartT > 0 and (now - ST.emergencyZeroSafeStartT) or 0
+	local trappedZeroSafe = (evadeTag == "EMERGENCY")
+		and (C.lastRolloutDiag.safe == 0)
+		and ((worstGap <= OPT.bailoutHopGap and worstClosing > 14) or (worstEffGap <= 10 and zeroSafeDur >= 0.20))
+
+	local outrunBy2x = fasterKiller
+		and (worstGap <= OPT.bailoutHopGap + 16)
+		and (worstEffGap <= 22)
+		and (C.lastRolloutDiag.safe <= 2)
+
+	local corneredFatal = (worstGap <= OPT.bailoutKickGap + 12) and (worstClosing > 18)
+
+	if trappedZeroSafe or outrunBy2x or corneredFatal then
+		local reason = outrunBy2x and "outrun_by_2x_killer"
+			or (trappedZeroSafe and "zero_safe_rays_trapped" or "critical_gap_bailout")
+		F.executeServerHopOrDisconnect(reason, false, true)
+		return true
+	end
+
+	return false
+end
+
+-- Smart Server Hunter & Giant-Avoider (runs periodically while calm)
+function F.evaluateServerHunter(me, myStableSz, isKingMode, threatHeads, preySnakes)
+	if ST.bailoutInProgress or (not OPT.serverHunter and not OPT.hopAwayFromGiants) then
+		return
+	end
+	local now = os.clock()
+	if (now - ST.lastHunterEvalT) < 1.5 then
+		return
+	end
+	ST.lastHunterEvalT = now
+
+	local timeInServer = now - ST.serverJoinClock
+	local myExact = F.getMyExactValue(me)
+	local mySize = myStableSz or me.Size.X
+
+	-- Count strictly bigger giants & high-value edible rivals
+	local giantThreat = nil
+	for _, th in ipairs(threatHeads) do
+		local strictlyBigger
+		if myExact and th.exact then
+			strictlyBigger = th.exact > myExact * 1.02
+		else
+			strictlyBigger = th.sz > mySize * 1.12
+		end
+		if strictlyBigger then
+			if not giantThreat or th.gap < giantThreat.gap then
+				giantThreat = th
+			end
+		end
+	end
+
+	-- 1. Proactively escape servers with an unkillable bigger giant!
+	if giantThreat and (OPT.hopAwayFromGiants or OPT.serverHunter) then
+		-- Hop immediately if giant is within 420 studs OR after 5s in server if giant dominates #1
+		if giantThreat.gap < 420 or timeInServer >= 5 then
+			ST.serverHunterStatus = ("Server: GIANT DETECTED (gap=%d) -> hopping!"):format(math.floor(giantThreat.gap))
+			F.executeServerHopOrDisconnect("giant_in_server", true, OPT.emergencyBailout and giantThreat.gap < 180)
+			return
+		end
+	end
+
+	if not OPT.serverHunter then
+		ST.serverHunterStatus = giantThreat and "Server: bigger giant present" or ("Server: safe (pool=" .. #C.serverPool .. ")")
+		return
+	end
+
+	-- Give new servers 10 seconds to finish loading snakes before judging if lobby is empty/dead
+	if timeInServer < 10 then
+		ST.serverHunterStatus = ("Hunter: scanning server (%.0fs)..."):format(10 - timeInServer)
+		return
+	end
+
+	-- Check if there are active DiceNormal, Epic+ Small Gifts, or worthwhile edible prey snakes!
+	local hasDice = #C.pickupCache.dice > 0
+	local hasRareGift = false
+	for _, g in ipairs(C.pickupCache.gifts) do
+		if (g.rarity or 0) >= 6 then
+			hasRareGift = true
+			break
+		end
+	end
+
+	local juicyRivals = 0
+	local totalPrey = 0
+	if preySnakes then
+		for _, sn in ipairs(preySnakes) do
+			if sn.fullPrey then
+				totalPrey = totalPrey + 1
+				local juicy = false
+				if myExact and sn.headExact then
+					-- Any rival within 1/1000 of our score (or >= 1T when we're smaller) is worth hunting!
+					juicy = (sn.headExact >= myExact / 1024) or (sn.headSize >= mySize * 0.65)
+				else
+					juicy = (sn.headSize >= mySize * 0.60)
+				end
+				if juicy then
+					juicyRivals = juicyRivals + 1
+				end
+			end
+		end
+	end
+
+	if hasDice or hasRareGift or juicyRivals > 0 then
+		ST.lastHunterActionT = now
+		ST.serverHunterStatus = ("Hunter: STAYING (%d juicy rivals, %d dice, pool=%d)"):format(
+			juicyRivals, #C.pickupCache.dice, #C.serverPool
+		)
+		return
+	end
+
+	local dryTime = now - ST.lastHunterActionT
+	if dryTime >= OPT.hunterDrySec then
+		ST.serverHunterStatus = ("Hunter: lobby dry (%d prey) -> hopping to busy server!"):format(totalPrey)
+		F.executeServerHopOrDisconnect("hunter_find_targets", true, false)
+	else
+		ST.serverHunterStatus = ("Hunter: lobby quiet (hop in %.0fs | pool=%d)"):format(
+			math.max(0, OPT.hunterDrySec - dryTime), #C.serverPool
+		)
+	end
+end
+
 
 -- =========================================================
 -- BLACK-BOX FLIGHT RECORDER & PERSISTENT JSON ROUND LOGGER
@@ -2862,7 +3407,7 @@ function F.analyzeSnakes(me, myStableSz)
 	-- Always use our STABLE (non-popped) size when deciding who can kill us!
 	local mySize = myStableSz or F.getStableSizeX(me, now)
 	local myHalf = mySize * 0.5
-	local myExact = F.readExactCubeValue(me, true)
+	local myExact = F.getMyExactValue(me)
 	local myNeck = F.getMyNeckSegments(me)
 
 	local megaScale = math.max(0, mySize - 6.5) * 3.8
@@ -3185,20 +3730,34 @@ function F.pickBestEscapeDirRollout(me, myStableSz, threatSnakes, threatHeads, a
 	local awayUX = awayMag > 1e-9 and (awayX / awayMag) or (arena.openMag > 1 and arena.openUX or 1)
 	local awayUZ = awayMag > 1e-9 and (awayZ / awayMag) or (arena.openMag > 1 and arena.openUZ or 0)
 
+	-- Identify fastest closing 2x-speed pursuer (even if other slower threats are nearby!)
+	local fastHead = primaryHead
+	local fastHeadSpd = 0
+	for _, th in ipairs(threatHeads) do
+		if th.gap < 155 and th.spd > simSpeed * 1.18 and th.closing > 18 and th.spd > fastHeadSpd then
+			fastHeadSpd = th.spd
+			fastHead = th
+		end
+	end
+
 	local macroUX, macroUZ = awayUX, awayUZ
 	local isPincer = closeThreatCount >= 2
 
-	-- Dedicated 2x-speed perpendicular juke (stops running straight away from 95-105 studs/s pursuers!)
-	if fasterPursuerClose and (not isPincer) and primaryHead and primaryHead.spd > 15 then
-		local kUX, kUZ = primaryHead.vx / primaryHead.spd, primaryHead.vz / primaryHead.spd
-		local kmX, kmZ = mpX - primaryHead.x, mpZ - primaryHead.z
+	-- Dedicated 2x-speed perpendicular juke (NEVER disabled by a pincer — running straight away from a 2x killer is 100% fatal!)
+	if fasterPursuerClose and fastHead and fastHead.spd > 15 then
+		local kUX, kUZ = fastHead.vx / fastHead.spd, fastHead.vz / fastHead.spd
+		local kmX, kmZ = mpX - fastHead.x, mpZ - fastHead.z
 		local latOff = kUX * kmZ - kUZ * kmX
 		local lx, lz = -kUZ, kUX
 		local rxP, rzP = kUZ, -kUX
 
-		-- Commit cleanly to one perpendicular side for 0.45s so we never chatter left/right!
+		-- Commit cleanly to the perpendicular side with MORE wall room (away from outer walls!) for 0.45s
 		if ST.jukeSide == 0 or now >= ST.jukeUntil then
-			if math.abs(latOff) > 12 then
+			local lClr = F.wallClearanceLong(w, mpX, mpZ, lx, lz, myHalf, 160)
+			local rClr = F.wallClearanceLong(w, mpX, mpZ, rxP, rzP, myHalf, 160)
+			if math.abs(lClr - rClr) > 45 then
+				ST.jukeSide = lClr >= rClr and 1 or -1
+			elseif math.abs(latOff) > 12 then
 				ST.jukeSide = latOff > 0 and 1 or -1
 			else
 				local toCX, toCZ = arena.cx - mpX, arena.cz - mpZ
@@ -3209,14 +3768,14 @@ function F.pickBestEscapeDirRollout(me, myStableSz, threatSnakes, threatHeads, a
 
 		local px, pz = ST.jukeSide == 1 and lx or rxP, ST.jukeSide == 1 and lz or rzP
 		local jx, jz
-		if primaryHead.gap <= 85 then
-			-- Sharp 105-110 deg cut sideways/slightly back past killer's nose (never straight into mouth!)
+		if fastHead.gap <= 95 then
+			-- Sharp 105-110 deg cut sideways/slightly back past killer's nose (forces 2x killer to overshoot!)
 			jx = px * 0.94 - kUX * 0.34
 			jz = pz * 0.94 - kUZ * 0.34
 		else
-			-- Wide 60-75 deg arc away + sideways to force killer to curve early
-			jx = awayUX * 0.45 + px * 0.89
-			jz = awayUZ * 0.45 + pz * 0.89
+			-- Wide 70 deg arc away + sideways to break straight-line pursuit early
+			jx = awayUX * 0.35 + px * 0.93
+			jz = awayUZ * 0.35 + pz * 0.93
 		end
 		local jm = math.sqrt(jx * jx + jz * jz)
 		if jm > 0.01 then
@@ -3411,11 +3970,12 @@ function F.pickBestEscapeDirRollout(me, myStableSz, threatSnakes, threatHeads, a
 				end
 			end
 
-			-- Emergency fallback: strictly prefers non-colliding rays -> longest time-to-impact -> max minGap (ZERO ghost bonus!)
+			-- Emergency fallback: prefers non-colliding rays -> longest TTI -> max minGap, and strong perpendicular cut vs 2x killers!
+			local fbMacroW = fasterPursuerClose and 1450 or 520
 			local fbScore = (hitThreat and 0 or 8000)
 				+ timeToImpact * 2400
 				+ minGap * 120
-				+ macroDot * 520
+				+ macroDot * fbMacroW
 				+ mouthPen
 			if not hitThreat then
 				fbScore = fbScore + math.min(endPrimaryGap, 180) * 28 + avgOvershoot * 650
@@ -3702,7 +4262,7 @@ function F.scanTargets(me, myStableSz, radius, safe, threatSnakes, threatHeads, 
 	local mpX, mpZ, mpY = mp.X, mp.Z, mp.Y
 	local mySize = myStableSz or me.Size.X
 	local myHalf = mySize * 0.5 + 1.4
-	local myExact = F.readExactCubeValue(me, true)
+	local myExact = F.getMyExactValue(me)
 	local maxEdibleCubeSize = mySize * 1.001
 	local stratTag = isKingMode and "[KING #1]" or (myRank and myRank > 0 and ("[CLIMB #" .. myRank .. "]") or "[CLIMB]")
 	arena = arena or ((safe and #threatHeads > 0) and F.getArenaGeometry(w, mpX, mpZ, myHalf, me) or nil)
@@ -4779,6 +5339,10 @@ function F.stepSteer()
 			genv.MERGE_INF = true
 			wantBoost = true
 		end
+		-- Death-proof Emergency Bailout check (instant Server Hop -> LP:Kick fail-safe when doomed!)
+		if F.checkEmergencyBailout(me, myStableSz, evadeTag, closestGap, threatHeads) then
+			evadeTag = "BAILOUT"
+		end
 		activeMode = evadeTag
 		ST.targetDebugText = ("%s (%d threat%s, gap=%d)"):format(
 			activeMode,
@@ -4787,6 +5351,7 @@ function F.stepSteer()
 			math.floor(closestGap)
 		)
 	elseif now < ST.antiCircleUntil and ST.antiCircleDir then
+		ST.emergencyZeroSafeStartT = 0
 		dir = F.pickBestSafeDir(me, myStableSz, ST.antiCircleDir, threatSnakes, threatHeads)
 		if OPT.godFarm and OPT.alwaysBoostSmart then
 			wantBoost = true
@@ -4794,6 +5359,10 @@ function F.stepSteer()
 		activeMode = "ANTI-CIRCLE"
 		ST.targetDebugText = "Breaking circle (open area)"
 	else
+		ST.emergencyZeroSafeStartT = 0
+		if OPT.godFarm or OPT.playOn then
+			F.evaluateServerHunter(me, myStableSz, isKingMode, threatHeads, preySnakes)
+		end
 		if OPT.playOn or OPT.godFarm then
 			local target, aimPos, targetIsBig, isSnake, lbl =
 				F.cachedTargetScan(me, myStableSz, OPT.scanRadius, OPT.godFarm, threatSnakes, threatHeads, preySnakes, arena, isKingMode, myRank)
@@ -4970,9 +5539,19 @@ function F.ensureSteer()
 		end
 	end)
 end
+F.loadVisitedServers()
+F.installTeleportFailSafe()
 F.ensureSteer()
 F.installPickupWatcher()
 F.installUserInputWatcher()
+
+-- Background server-pool pre-fetcher (keeps fresh public servers ready with 0ms HTTP wait for Emergency Bailout & Server Hunter!)
+task.spawn(function()
+	pcall(F.refreshServerPool, true)
+	while ST.alive and task.wait(38) do
+		pcall(F.refreshServerPool, false)
+	end
+end)
 
 do
 local Main = ST.Window:CreateTab({ Name = "Main", Icon = "rocket" })
@@ -5059,8 +5638,8 @@ m3:CreateToggle({
 	end,
 })
 m3:CreateToggle({
-	Name = "Priority #3: PowerOrbs (shield/boost/magnet)",
-	Default = true,
+	Name = "Priority #3: PowerOrbs (OFF by default — rarely collectible)",
+	Default = false,
 	Callback = function(on)
 		OPT.targetPowerups = on
 		C.pickupCache.t = 0
@@ -5181,6 +5760,95 @@ m3:CreateToggle({ Name = "Auto play", Callback = function(on) OPT.playOn = on en
 m3:CreateToggle({ Name = "Auto evade", Callback = function(on) OPT.godOn = on end })
 m3:CreateToggle({ Name = "Block aura (pull toward blocks in radius)", Callback = function(on) OPT.auraOn = on end })
 m3:CreateSlider({ Name = "Aura radius", Min = 10, Max = 400, Default = 60, Step = 5, Callback = function(n) OPT.auraR = n end })
+
+local m4 = Main:CreateSection("Emergency Escape & Server Hunter")
+local lblServer = m4:CreateLabel(ST.serverHunterStatus)
+task.spawn(function()
+	while ST.alive and task.wait(0.75) do
+		pcall(function()
+			lblServer:SetText(ST.serverHunterStatus .. (" | pool=%d"):format(#C.serverPool))
+		end)
+	end
+end)
+
+m4:CreateToggle({
+	Name = "NEVER DIE Bailout (Auto Server Hop -> Disconnect fallback)",
+	Default = true,
+	Callback = function(on)
+		OPT.emergencyBailout = on
+		F.logUserAction("toggle_emergency_bailout", { enabled = on })
+	end,
+})
+m4:CreateSlider({
+	Name = "Bailout Server-Hop gap (studs when 0 safe rays)",
+	Min = 30,
+	Max = 110,
+	Default = 58,
+	Step = 2,
+	Callback = function(n)
+		OPT.bailoutHopGap = n
+	end,
+})
+m4:CreateSlider({
+	Name = "Last-ms Hard Disconnect gap (instant Kick to save size)",
+	Min = 15,
+	Max = 48,
+	Default = 26,
+	Step = 2,
+	Callback = function(n)
+		OPT.bailoutKickGap = n
+	end,
+})
+m4:CreateToggle({
+	Name = "Auto-reload script after Server Hop (queue_on_teleport)",
+	Default = true,
+	Callback = function(on)
+		OPT.bailoutAutoReload = on
+	end,
+})
+m4:CreateToggle({
+	Name = "Auto-hop away if a bigger giant is in this server",
+	Default = false,
+	Callback = function(on)
+		OPT.hopAwayFromGiants = on
+		F.logUserAction("toggle_hop_away_giants", { enabled = on })
+	end,
+})
+m4:CreateToggle({
+	Name = "Smart Server Hunter (hop busy servers -> kill #2/#3 -> hop)",
+	Default = false,
+	Callback = function(on)
+		OPT.serverHunter = on
+		ST.lastHunterActionT = os.clock()
+		F.logUserAction("toggle_server_hunter", { enabled = on })
+	end,
+})
+m4:CreateSlider({
+	Name = "Server Hunter dry-lobby timer (sec before hopping)",
+	Min = 15,
+	Max = 120,
+	Default = 40,
+	Step = 5,
+	Callback = function(n)
+		OPT.hunterDrySec = n
+	end,
+})
+m4:CreateButton({
+	Name = "Smart Hop to Busy Unvisited Server Now",
+	Callback = function()
+		F.logUserAction("manual_smart_hop", {})
+		if #C.serverPool == 0 then
+			F.refreshServerPool(true)
+		end
+		F.executeServerHopOrDisconnect("manual_smart_hop", true, false)
+	end,
+})
+m4:CreateButton({
+	Name = "Emergency Disconnect Now (Keep Size)",
+	Callback = function()
+		F.hardDisconnectNow("manual_emergency_disconnect")
+	end,
+})
 
 end
 
@@ -5695,6 +6363,10 @@ genv.MERGE_CLEANUP = function()
 		ST.inputChangedConn:Disconnect()
 		ST.inputChangedConn = nil
 	end
+	if ST.teleportFailConn then
+		ST.teleportFailConn:Disconnect()
+		ST.teleportFailConn = nil
+	end
 	if ST.idle then
 		ST.idle:Disconnect()
 		ST.idle = nil
@@ -5725,4 +6397,23 @@ genv.MERGE_CLEANUP = function()
 	end
 end
 
-SN:Notify({ Title = "Merge.io", Content = "Custom build v" .. CONFIG.SCRIPT_VERSION .. " loaded", Duration = 3 })
+-- If we arrived via Emergency Bailout or Server Hunter hop, restore Smart Auto Play & Hunter state automatically!
+do
+	local handoff = F.consumeHandoffState()
+	if handoff then
+		if handoff.emergencyBailout ~= nil then OPT.emergencyBailout = handoff.emergencyBailout end
+		if handoff.hopAwayFromGiants ~= nil then OPT.hopAwayFromGiants = handoff.hopAwayFromGiants end
+		if handoff.serverHunter ~= nil then OPT.serverHunter = handoff.serverHunter end
+		if handoff.godFarm then
+			OPT.godFarm = true
+			genv.MERGE_INF = true
+		end
+		SN:Notify({
+			Title = "Merge.io v" .. CONFIG.SCRIPT_VERSION,
+			Content = ("Resumed after hop (%s) | AutoPlay=%s"):format(tostring(handoff.reason), tostring(OPT.godFarm)),
+			Duration = 4,
+		})
+	else
+		SN:Notify({ Title = "Merge.io", Content = "Custom build v" .. CONFIG.SCRIPT_VERSION .. " loaded", Duration = 3 })
+	end
+end
