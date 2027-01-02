@@ -1,4 +1,4 @@
--- Merge.io — Standalone Merged Script (v19.0 — Death-Proof Emergency Bailout + Smart Server Hunter + Qd Suffix & Live ValCache + Unbreakable 2x Juke)
+-- Merge.io — Standalone Merged Script (v20.0 — Small-Snake Kill Fix + Zero Flip-Flop Targeting + Scaled Evasion + 60 FPS CLIMB Optimization)
 -- Replaces Skyline Network Loader + Loader Core + Merge.io.lua
 -- Load via: loadstring(game:HttpGet("https://raw.githubusercontent.com/AdaptCharm/lua/main/Merge.io.lua?t=" .. os.time()))()
 
@@ -6,7 +6,7 @@ local CONFIG = {
 	GAME_ID = 10780713236, -- Merge.io Universe/GameId
 	ENFORCE_GAME_ID = true,
 	UI_LIB_URL = "https://gitlab.com/skyline-network-team/skyline-network/-/raw/main/Skyline%20Network/Skyline%20Network%20UI.luau?ref_type=heads",
-	SCRIPT_VERSION = "19.0",
+	SCRIPT_VERSION = "20.0",
 	LOG_FOLDER = "MergeIO_Logs",
 	LOG_FILE = "MergeIO_Logs/rounds.json",
 	LIVE_LOG_FILE = "MergeIO_Logs/live_round.json",
@@ -676,7 +676,7 @@ function F.isSegmentBlockedByWall(w, ax, az, bx, bz, half, stopEarly)
 		return false
 	end
 	local ux, uz = dx / dist, dz / dist
-	local step = 4
+	local step = math.max(7, half * 1.1)
 	local d = step
 	while d <= maxCheck do
 		if F.isPointBlocked(w, ax + ux * d, az + uz * d, half) then
@@ -1750,7 +1750,15 @@ function F.updateLeaderboardStrategy(me, myStableSz, threatHeads, preySnakes)
 	end)
 
 	local worldRank = biggerCount + 1
-	local effectiveRank = hudRank and math.max(hudRank, worldRank) or worldRank
+	local effectiveRank
+	if hudRank then
+		effectiveRank = math.max(hudRank, worldRank)
+	elseif topNames and #topNames >= 2 then
+		-- HUD "Top Cubes!" is visible and we aren't on it -> definitely NOT #1 (prevents streaming-out false KING mode!)
+		effectiveRank = math.max(#topNames + 1, worldRank)
+	else
+		effectiveRank = worldRank
+	end
 	ST.currentLeaderboardRank = effectiveRank
 
 	local rankBase = (effectiveRank == 1) and 1 or effectiveRank
@@ -3410,14 +3418,17 @@ function F.analyzeSnakes(me, myStableSz)
 	local myExact = F.getMyExactValue(me)
 	local myNeck = F.getMyNeckSegments(me)
 
-	local megaScale = math.max(0, mySize - 6.5) * 3.8
-	local effBaseFlee = OPT.fleeRadius + megaScale
-	local hardMaxTriggerGap = effBaseFlee + 115
-	local hardMaxConeGap = effBaseFlee + 105
+	-- Scale flee radius proportionally when tiny (sz 4..10) so small snakes aren't paralyzed across 1/4 of the map!
+	local smallScale = math.clamp(0.58 + math.max(0, mySize - 4.0) * 0.07, 0.58, 1.0)
+	local megaScale = math.max(0, mySize - 8.5) * 3.5
+	local effBaseFlee = OPT.fleeRadius * smallScale + megaScale
+	local hardMaxTriggerGap = effBaseFlee + 110
+	local hardMaxConeGap = effBaseFlee + 100
 
 	-- Slight safety margin so merge-pop jitter never misclassifies an equal/bigger snake as prey
+	-- When exact value is unavailable on tiny snakes (step = 0.28 studs/tier), require >= 0.14 studs smaller to hunt as prey!
 	local threatSizeFloor = mySize * 0.995
-	local preySizeCeiling = mySize * 0.988
+	local preySizeCeiling = math.min(mySize * 0.985, mySize - 0.14)
 
 	local threatSnakes = {}
 	local threatHeads = {}
@@ -3542,10 +3553,15 @@ function F.analyzeSnakes(me, myStableSz)
 
 						if isHead then
 							local sizeRatio = seg.sz / math.max(mySize, 0.1)
-							local giantBonus = sizeRatio > 1.06 and math.min(55, (sizeRatio - 1.0) * 95) or 0
-							local speedBonus = seg.spd > ST.mySpeed * 1.08 and math.min(45, (seg.spd - ST.mySpeed) * 0.65) or 0
+							local isPassiveThreat = (seg.spd < 10) or (closingSpeed < 4)
+							local giantBonus = (not isPassiveThreat and sizeRatio > 1.06) and math.min(48, (sizeRatio - 1.0) * 75) or 0
+							local speedBonus = (not isPassiveThreat and seg.spd > ST.mySpeed * 1.08) and math.min(45, (seg.spd - ST.mySpeed) * 0.65) or 0
 							local closingBonus = math.clamp(closingSpeed * 0.65, 0, 90)
 							local triggerGap = effBaseFlee + giantBonus + speedBonus + closingBonus
+							if isPassiveThreat then
+								-- Stationary/receding threats still keep a clean safety bubble without triggering 160-stud ping-pong loops!
+								triggerGap = math.min(triggerGap, 56 + myHalf * 2.2)
+							end
 
 							local inForwardCone = false
 							if seg.spd > 18 and closingSpeed > 12 and gap <= hardMaxConeGap then
@@ -3660,8 +3676,9 @@ function F.pickBestEscapeDirRollout(me, myStableSz, threatSnakes, threatHeads, a
 	local myHalf = mySize * 0.5 + 1.8
 	arena = arena or F.getArenaGeometry(w, mpX, mpZ, myHalf, me)
 
-	local megaScale = math.max(0, mySize - 6.5) * 3.8
-	local effBaseFlee = OPT.fleeRadius + megaScale
+	local smallScale = math.clamp(0.58 + math.max(0, mySize - 4.0) * 0.07, 0.58, 1.0)
+	local megaScale = math.max(0, mySize - 8.5) * 3.5
+	local effBaseFlee = OPT.fleeRadius * smallScale + megaScale
 	local latLead = CONFIG.SERVER_LATENCY_LEAD
 
 	local simSpeed = math.clamp(ST.mySpeed, 28, 250)
@@ -4173,15 +4190,18 @@ function F.isTargetCornerTrap(x, z, arena, threatHeads)
 	local dwz = math.max(0, arena.hz - math.abs(z - arena.cz))
 	local targetMinWall = math.min(dwx, dwz)
 	local targetCornerRoom = dwx + dwz
-	if targetMinWall >= 120 and targetCornerRoom >= 270 then
+	if targetMinWall >= 95 and targetCornerRoom >= 220 then
 		return false
 	end
 	local targetDistCenter = math.sqrt((x - arena.cx) ^ 2 + (z - arena.cz) ^ 2)
 	for _, th in ipairs(threatHeads) do
-		if th.gap < 300 then
+		-- Only reject corner targets when a threat is ACTUALLY near the target & active (not an AFK snake 240 studs away!)
+		local distThToTarget = math.sqrt((x - th.x) ^ 2 + (z - th.z) ^ 2)
+		local activeNear = (th.spd >= 12 and distThToTarget < 175 and th.gap < 215)
+			or (distThToTarget < 115 and th.gap < 175)
+		if activeNear then
 			local thDistCenter = math.sqrt((th.x - arena.cx) ^ 2 + (th.z - arena.cz) ^ 2)
-			local distThToTarget = math.sqrt((x - th.x) ^ 2 + (z - th.z) ^ 2)
-			if distThToTarget < 250 and thDistCenter < targetDistCenter + 25 then
+			if thDistCenter < targetDistCenter + 20 then
 				return true
 			end
 		end
@@ -4225,19 +4245,28 @@ function F.segmentBlockedByThreat(mpX, mpZ, tx, tz, myHalf, threatSnakes, threat
 end
 
 function F.computeInterceptXZ(w, mpX, mpZ, myHalf, sx, sz, vx, vz, dist)
-	if dist <= 28 then
+	local tSpd = math.sqrt(vx * vx + vz * vz)
+	if tSpd < 3 then
 		return sx, sz
 	end
-	local speed = math.max(ST.mySpeed, 40)
-	local maxLead = math.clamp(((dist - 24) / speed) * 0.72, 0, 0.50)
+	local speed = math.max(ST.mySpeed, 38)
+	-- ALWAYS lead by at least server latency + punch-through (0.28s) so tiny snakes slice IN FRONT OF the enemy's real server head
+	-- instead of tailgating 6-8 studs behind their client mesh and leaving their head alive!
+	local minPunchLead = CONFIG.SERVER_LATENCY_LEAD + 0.12
+	local travelLead = (dist / speed) * 0.65
+	local maxLead = math.clamp(minPunchLead + travelLead * 0.55, minPunchLead, 0.62)
+	-- Cap physical lead offset to 38 studs max (and at least 8 studs ahead when right on top of a moving head!)
+	local leadDist = math.clamp(tSpd * maxLead, dist < 24 and 8.5 or 4.0, 38.0)
+	local ux, uz = vx / tSpd, vz / tSpd
+
 	if not w then
-		return sx + vx * maxLead, sz + vz * maxLead
+		return sx + ux * leadDist, sz + uz * leadDist
 	end
-	for _, frac in ipairs({ 1.0, 0.55, 0.25, 0.0 }) do
-		local lt = maxLead * frac
-		local ix = sx + vx * lt
-		local iz = sz + vz * lt
-		if not F.isPointBlocked(w, ix, iz, myHalf) and not F.isSegmentBlockedByWall(w, mpX, mpZ, ix, iz, myHalf, myHalf * 0.5) then
+	for _, frac in ipairs({ 1.0, 0.65, 0.35, 0.0 }) do
+		local ld = leadDist * frac
+		local ix = sx + ux * ld
+		local iz = sz + uz * ld
+		if not F.isPointBlocked(w, ix, iz, myHalf) and (dist < 22 or not F.isSegmentBlockedByWall(w, mpX, mpZ, ix, iz, myHalf, myHalf * 0.5)) then
 			return ix, iz
 		end
 	end
@@ -4312,12 +4341,13 @@ function F.scanTargets(me, myStableSz, radius, safe, threatSnakes, threatHeads, 
 			if not (banUntil and now < banUntil) then
 				local d = math.sqrt((pk.x - mpX) ^ 2 + (pk.z - mpZ) ^ 2)
 				if d <= OPT.giftRadius then
+					local isActiveGift = (pk.part == ST.currentTarget)
 					local unsafe = safe
 						and #threatHeads > 0
 						and (
-							F.pointInThreatZone(pk.x, pk.z, myHalf, 8, threatSnakes, threatHeads)
-							or F.isTargetCornerTrap(pk.x, pk.z, arena, threatHeads)
-							or F.segmentBlockedByThreat(mpX, mpZ, pk.x, pk.z, myHalf, threatSnakes, threatHeads)
+							F.pointInThreatZone(pk.x, pk.z, myHalf, isActiveGift and 0 or 8, threatSnakes, threatHeads)
+							or (not isActiveGift and F.isTargetCornerTrap(pk.x, pk.z, arena, threatHeads))
+							or (not isActiveGift and F.segmentBlockedByThreat(mpX, mpZ, pk.x, pk.z, myHalf, threatSnakes, threatHeads))
 						)
 					if not unsafe then
 						local r = pk.rarity or 2
@@ -4675,8 +4705,10 @@ function F.scanTargets(me, myStableSz, radius, safe, threatSnakes, threatHeads, 
 				end
 
 				if highTierPrey then
+					local headDistSq = headSeg and ((headSeg.x - mpX)^2 + (headSeg.z - mpZ)^2) or 1e18
+					-- Prefer killing the head directly whenever the head is within 90 studs so we finish kills instead of nibbling tails!
 					for _, seg in ipairs(sn.segs) do
-						if seg.part ~= sn.head and seg.sz >= sn.headSize * 0.78 then
+						if headDistSq > (90 * 90) and seg.part ~= sn.head and seg.sz >= sn.headSize * 0.78 then
 							local banUntil = C.unreachableTargets[seg.part]
 							if not (banUntil and now < banUntil) then
 								local dx, dz = seg.x - mpX, seg.z - mpZ
@@ -4835,8 +4867,9 @@ function F.scanTargets(me, myStableSz, radius, safe, threatSnakes, threatHeads, 
 		return a.baseScore > b.baseScore
 	end)
 
-	local topK = math.min(#cands, 36)
-	local corridorLimit = math.min(#cands, 95)
+	local topK = math.min(#cands, 16)
+	local hopK = math.min(topK, 10)
+	local corridorLimit = math.min(#cands, 50)
 	local sweepWidthBase = mySize * 0.85 + 3.5
 
 	local bestItem = nil
@@ -4878,13 +4911,15 @@ function F.scanTargets(me, myStableSz, radius, safe, threatSnakes, threatHeads, 
 		local totalVal1 = A.weight + corridorVal + clusterVal
 		local score = totalVal1 / A.effD
 
-		for j = 1, topK do
+		-- Fast two-hop lookahead using lightweight midpoint check (eliminates 45-100ms CPU spikes in CLIMB mode!)
+		for j = 1, hopK do
 			if j ~= i then
 				local C = cands[j]
 				local dx, dz = C.x - A.aimX, C.z - A.aimZ
 				local dAC = math.sqrt(dx * dx + dz * dz)
 				if dAC > 0.5 and dAC < 145 then
-					if not (w and F.isSegmentBlockedByWall(w, A.aimX, A.aimZ, C.x, C.z, myHalf, C.sz * 0.25)) then
+					local midBlocked = w and F.isPointBlocked(w, (A.aimX + C.x) * 0.5, (A.aimZ + C.z) * 0.5, myHalf)
+					if not midBlocked then
 						local dot2 = (dx / dAC) * A.ux + (dz / dAC) * A.uz
 						local turn2 = (1 - dot2) * (turnCost * 0.7)
 						local twoHopScore = (totalVal1 + C.weight * 0.85) / (A.effD + dAC + turn2)
@@ -4950,7 +4985,7 @@ end
 C.targetCache = { t = 0 }
 function F.cachedTargetScan(me, myStableSz, radius, safe, threatSnakes, threatHeads, preySnakes, arena, isKingMode, myRank)
 	local now = os.clock()
-	local ttl = ST.currentTargetIsSnake and 0.05 or 0.09
+	local ttl = ST.currentTargetIsSnake and 0.06 or 0.16
 	if
 		C.targetCache.me ~= me
 		or C.targetCache.safe ~= safe
@@ -5109,9 +5144,14 @@ function F.updateCircleAndTargetWatchdog(me, myStableSz, target, isSnake, threat
 				end
 			end
 
-			local stallLimit = ST.lockIsTopRival and 3.2 or (ST.lockIsPickup and 2.4 or (ST.lockIsSnake and 1.6 or 1.5))
-			local totalLimit = ST.lockIsTopRival and 11.0 or (ST.lockIsPickup and 14.0 or (ST.lockIsSnake and 4.2 or 3.6))
-			if dist < ST.lockBestDist - 3.5 then
+			-- Dynamic limits based on our actual speed so small 41 studs/s snakes never abort cubes/kills mid-flight!
+			local stallLimit = ST.lockIsTopRival and 3.4 or (ST.lockIsPickup and 2.8 or (ST.lockIsSnake and 2.2 or 1.8))
+			local speedFactor = math.clamp(55 / math.max(ST.mySpeed, 25), 0.85, 2.2)
+			local totalLimit = ST.lockIsTopRival and 14.0
+				or (ST.lockIsPickup and (18.0 * speedFactor)
+				or (ST.lockIsSnake and (7.5 * speedFactor) or (6.5 * speedFactor)))
+			local progEps = (ST.lockIsSnake and dist < 14) and 1.4 or 3.0
+			if dist < ST.lockBestDist - progEps then
 				ST.lockBestDist = dist
 				ST.lockLastProgressT = now
 			elseif (now - ST.lockLastProgressT > stallLimit) or (now - ST.lockStartT > totalLimit) then
@@ -5442,12 +5482,22 @@ function F.stepSteer()
 					local baseBoost = wantBoost or OPT.alwaysBoostSmart or targetIsBig or isSnake or isPickup
 					if baseBoost and OPT.smartTurnBrake and not alreadyTouchedPickup and not OPT.autoBoostOn and not OPT.speedOn and dir and ST.currentHeading then
 						local alignDot = ST.currentHeading.X * dir.X + ST.currentHeading.Z * dir.Z
-						local brakeRange = isPickup and (34 + myStableSz * 1.1) or (70 + myStableSz * 2.5)
-						local closeRange = isPickup and (20 + myStableSz * 0.7) or (26 + myStableSz * 1.5)
-						if (liveDist < brakeRange and alignDot < 0.80) or (liveDist < closeRange and alignDot < 0.88) then
-							baseBoost = false
-							brakingForTurn = true
-							activeMode = "TURN"
+						if isSnake then
+							-- NEVER cut boost inside 18 studs of a prey snake! Keep full 41.6+ studs/s punch-through speed to kill their head!
+							local snakeBrakeMax = 55 + myStableSz * 1.8
+							if liveDist > 18 and liveDist < snakeBrakeMax and alignDot < 0.45 then
+								baseBoost = false
+								brakingForTurn = true
+								activeMode = "TURN"
+							end
+						else
+							local brakeRange = isPickup and (34 + myStableSz * 1.1) or (55 + myStableSz * 2.0)
+							local closeRange = isPickup and (20 + myStableSz * 0.7) or (22 + myStableSz * 1.2)
+							if (liveDist < brakeRange and alignDot < 0.75) or (liveDist < closeRange and alignDot < 0.85) then
+								baseBoost = false
+								brakingForTurn = true
+								activeMode = "TURN"
+							end
 						end
 					end
 					wantBoost = baseBoost
