@@ -1,4 +1,4 @@
--- Merge.io — Standalone Merged Script (v23.0 — Poison-Proof Size/Value Validator + Full-Map Rival Hunt for #1/#2/#3 + Defensive Bubble Fix)
+-- Merge.io — Standalone Merged Script (v24.0 — Overnight AFK Auto-Portal & Default Auto-Play + Auto-Claim Quests + Pre-Combat Tail Bailout)
 -- Replaces Skyline Network Loader + Loader Core + Merge.io.lua
 -- Load via: loadstring(game:HttpGet("https://raw.githubusercontent.com/AdaptCharm/lua/main/Merge.io.lua?t=" .. os.time()))()
 
@@ -6,7 +6,7 @@ local CONFIG = {
 	GAME_ID = 10780713236, -- Merge.io Universe/GameId
 	ENFORCE_GAME_ID = true,
 	UI_LIB_URL = "https://gitlab.com/skyline-network-team/skyline-network/-/raw/main/Skyline%20Network/Skyline%20Network%20UI.luau?ref_type=heads",
-	SCRIPT_VERSION = "23.0",
+	SCRIPT_VERSION = "24.0",
 	LOG_FOLDER = "MergeIO_Logs",
 	LOG_FILE = "MergeIO_Logs/rounds.json",
 	LIVE_LOG_FILE = "MergeIO_Logs/live_round.json",
@@ -573,8 +573,9 @@ end
 -- =========================================================
 -- SETTINGS & STATE
 -- =========================================================
-OPT.playOn, OPT.godOn, OPT.auraOn, OPT.auraR, OPT.godFarm = false, false, false, 60, false
+OPT.playOn, OPT.godOn, OPT.auraOn, OPT.auraR, OPT.godFarm = false, false, false, 60, true
 OPT.autoBoostOn, OPT.speedOn = false, false
+genv.MERGE_INF = true -- Smart auto play is ON by default for Overnight AFK
 
 OPT.targetDice = true -- PRIORITY #1: Immediately target free white Dice (DiceNormal) across the entire map
 OPT.targetGifts = true -- PRIORITY #2: Target small free gifts sorted rarest -> least rarest (red/epic > blue/rare > common)
@@ -584,14 +585,19 @@ OPT.smartSkipWeakCubes = true -- Automatically skip worthless low-tier floor cub
 OPT.liveTelemetry = true -- Stream real-time current-round telemetry to MergeIO_Logs/live_round.json with [USER]/[BOT] prefixes
 OPT.killBeforeDice = true -- Smart Kill-Before-Dice: finish a close high-value kill first, THEN multiply with Dice!
 OPT.autoPlaytimeGifts = true -- Auto-claim Playtime Gifts (including 1h Big Prize) by default
+OPT.autoClaimQuests = true -- Auto-claim completed Quests (Daily / Weekly / Achievements + Completion Rewards) by default
 OPT.autoSpinWheel = true -- Auto-spin FREE Wheel spins by default (never clicks Robux spins!)
 OPT.autoSpendPoints = true -- Auto-spend free level-up Stat Points by default
 OPT.autoGemUpgrades = true -- Auto-upgrade abilities with free Gems/Diamonds (strictly Robux-safe)
 OPT.autoPickPerks = true -- Auto-open red Perk Card button & pick best growth/speed card (Turbo, Double Dash, Magnet, etc.)
 OPT.autoUseActivePerk = true -- Auto-trigger active perk (Dash / Double Dash) for lunge-kills, Dice sprints & escapes!
-OPT.emergencyBailout = true -- NEVER DIE: Auto-Server-Hop (or instant disconnect fallback) when trapped & about to be killed!
-OPT.bailoutHopGap = 56 -- Trigger pre-cached Server Hop when doomed (0 safe rays >= 0.22s) within this REAL gap (studs)
+OPT.autoEnterPortal = true -- Overnight AFK: automatically dismiss popups & walk through the Play portal after joining/hopping!
+OPT.antiAfk = true -- Overnight AFK: prevent Roblox 20-minute idle disconnect by default!
+OPT.emergencyBailout = true -- PRE-COMBAT ESCAPE: Hop servers BEFORE killer bites tail/triggers combat tag!
+OPT.bailoutHopGap = 64 -- Trigger pre-cached Server Hop when doomed (0 safe rays >= 0.20s) within this REAL head gap (studs)
+OPT.bailoutTailGap = 54 -- Pre-combat tail guard: Server Hop BEFORE a closing killer bites ANY of our tail cubes!
 OPT.bailoutKickGap = 24 -- Last-split-second hard disconnect (LP:Kick) ONLY inside this REAL gap (never from 100+ studs!)
+OPT.bailoutAllowKick = true -- Allow LP:Kick fail-safe if teleport hasn't finished (turn OFF for 100% AFK Server-Hop-only)
 OPT.bailoutDryRun = false -- Test/Verify mode: notifies & logs when bailout WOULD trigger without actually hopping/kicking
 OPT.bailoutAutoReload = true -- Auto-queue script via queue_on_teleport when hopping servers
 OPT.hopAwayFromGiants = false -- Proactively hop away from any server containing a strictly bigger giant snake
@@ -686,7 +692,19 @@ ST.lastFps = 60
 ST.windowMaxDtMs = 0
 ST.lastNeckGap = 999
 ST.lastRealNeckGap = 999
+ST.lastRealTailGap = 999
+ST.fastPursuerStartT = 0
+ST.relentlessChaseStartT = 0
+ST.inCombatUntil = 0
+ST.prevMySegCount = 0
 ST.lastDryRunLogT = 0
+ST.questsClaimedCount = 0
+ST.questClaimBusy = false
+ST.lastQuestCheckT = 0
+ST.lobbyStatus = "Lobby: idle"
+ST.lobbyPortalCache = { t = 0, pos = nil, part = nil, label = nil }
+ST.lobbyNearPortalSince = 0
+ST.lastPopupDismissT = 0
 C.lastRolloutDiag = { safe = 24, wall = 0, threat = 0 }
 
 -- v17.0 User Intervention & Real-Time Live Round Logger State
@@ -1999,9 +2017,13 @@ function F.saveHandoffState(reason)
 			savedAt = os.time(),
 			reason = reason or "hop",
 			godFarm = OPT.godFarm,
+			autoEnterPortal = OPT.autoEnterPortal,
+			autoClaimQuests = OPT.autoClaimQuests,
+			antiAfk = OPT.antiAfk,
 			serverHunter = OPT.serverHunter,
 			hopAwayFromGiants = OPT.hopAwayFromGiants,
 			emergencyBailout = OPT.emergencyBailout,
+			bailoutAllowKick = OPT.bailoutAllowKick,
 		}))
 	end)
 end
@@ -2201,11 +2223,14 @@ function F.installTeleportFailSafe()
 	end)
 end
 
--- Runs every frame while fleeing: STRICT real-distance + persistence gates (ZERO false positives on Dash bursts from 100+ studs!)
--- Stage 1 tries pre-cached Server Hop first (~45-68 studs); Stage 2 hard-disconnects ONLY when physically imminent (<= 24-34 studs)!
+-- PRE-COMBAT EMERGENCY ESCAPE (v24.0):
+-- Merge.io destroys your snake if you leave AFTER a killer bites your tail ("You left in combat").
+-- Stage 1 therefore hops EARLY — before ANY tail cube is touched — using real head+tail distance + sustained 2x-speed & relentless-chase timers!
 function F.checkEmergencyBailout(me, myStableSz, evadeTag, closestGap, threatHeads)
 	if not OPT.emergencyBailout then
 		ST.emergencyZeroSafeStartT = 0
+		ST.fastPursuerStartT = 0
+		ST.relentlessChaseStartT = 0
 		return false
 	end
 
@@ -2223,95 +2248,124 @@ function F.checkEmergencyBailout(me, myStableSz, evadeTag, closestGap, threatHea
 		if th.effGap < worstEffGap then
 			worstEffGap = th.effGap
 		end
-		if th.gap < 130 and th.closing > worstClosing then
+		if th.gap < 150 and th.closing > worstClosing then
 			worstClosing = th.closing
 			worstSpd = th.spd
 		end
-		-- Only classify as fasterKiller when physically close (< 110 studs) and genuinely closing fast!
-		if th.gap < 110 and th.spd > ST.mySpeed * 1.22 and th.closing > 28 then
+		-- Classify as faster 2x-speed pursuer when inside 130 studs and genuinely closing fast (> 1.24x our speed)
+		if th.gap < 130 and th.spd > ST.mySpeed * 1.24 and th.closing > 30 then
 			fasterKiller = true
 		end
 	end
 
 	local safeRays = C.lastRolloutDiag.safe
 	local realNeck = ST.lastRealNeckGap
+	local realTail = ST.lastRealTailGap
+	local alreadyInCombat = (now < ST.inCombatUntil)
 
-	-- STAGE 2 (SPLIT-SECOND HARD DISCONNECT FAIL-SAFE):
-	-- HARD PHYSICAL GATE: NEVER kicks when real gap > 34 studs! Uses ST.lastRealNeckGap (real neck distance, NEVER projected ghost!)
-	local imminentReason = nil
-	if worstGap <= 18 then
-		imminentReason = "contact_gap"
-	elseif worstGap <= OPT.bailoutKickGap and worstClosing > 15 and safeRays <= 1 then
-		imminentReason = "kick_gap_trapped"
-	elseif realNeck <= 14 and worstGap <= 34 and worstClosing > 10 then
-		imminentReason = "real_neck_bite"
-	elseif ST.bailoutInProgress and worstGap <= (OPT.bailoutKickGap + 4) and worstClosing > 15 then
-		imminentReason = "closing_during_hop"
-	end
-
-	if imminentReason then
-		local valTxt = ST.lastKnownMyExact and F.formatShort(ST.lastKnownMyExact) or ("sz " .. F.round1(myStableSz))
-		local detail = ("%s (gap=%.0f, rNeck=%.0f, spd=%.0f, safe=%d, %s)"):format(
-			imminentReason, worstGap, realNeck < 900 and realNeck or -1, worstSpd, safeRays, valTxt
-		)
-		if OPT.bailoutDryRun then
-			if (now - ST.lastDryRunLogT) >= 1.5 then
-				ST.lastDryRunLogT = now
-				F.logRoundEvent("bailout_dryrun", { stage = 2, reason = imminentReason, gap = F.round1(worstGap), rNeck = F.round1(realNeck), spd = F.round1(worstSpd), safe = safeRays })
-				F.N("Bailout DRY-RUN (Stage 2)", "WOULD KICK: " .. detail)
-			end
-			return false
+	-- Track sustained 2x-speed pursuit (0.25s persistence cleanly filters out 1-frame Dash spikes while catching real 2x speed BEFORE tail bite!)
+	if fasterKiller then
+		if ST.fastPursuerStartT == 0 then
+			ST.fastPursuerStartT = now
 		end
-		F.hardDisconnectNow(detail)
-		return true
+	else
+		ST.fastPursuerStartT = 0
 	end
+	local fastDur = ST.fastPursuerStartT > 0 and (now - ST.fastPursuerStartT) or 0
 
-	-- Track how long we have had 0 safe escape rays WHILE physically close (<= hopGap + 16 studs)
-	if evadeTag == "EMERGENCY" and safeRays == 0 and worstGap <= (OPT.bailoutHopGap + 16) then
+	-- Track relentless pursuer duration (if a stronger snake chases us continuously for >= 6s, hop cleanly out of combat BEFORE they pop 2x speed!)
+	if worstGap < 135 and worstClosing > 15 then
+		if ST.relentlessChaseStartT == 0 then
+			ST.relentlessChaseStartT = now
+		end
+	else
+		ST.relentlessChaseStartT = 0
+	end
+	local chaseDur = ST.relentlessChaseStartT > 0 and (now - ST.relentlessChaseStartT) or 0
+
+	-- Track how long we have had 0 safe escape rays WHILE physically close (<= hopGap + 35 studs)
+	if evadeTag == "EMERGENCY" and safeRays == 0 and worstGap <= (OPT.bailoutHopGap + 35) then
 		if ST.emergencyZeroSafeStartT == 0 then
 			ST.emergencyZeroSafeStartT = now
 		end
 	else
 		ST.emergencyZeroSafeStartT = 0
 	end
+	local zeroSafeDur = ST.emergencyZeroSafeStartT > 0 and (now - ST.emergencyZeroSafeStartT) or 0
+
+	-- STAGE 2 (SPLIT-SECOND HARD DISCONNECT FAIL-SAFE — FIRES *BEFORE* TAIL BITE IF TELEPORT IS STILL NEGOTIATING!):
+	-- Only fires if OPT.bailoutAllowKick is ON. If we are ALREADY combat-tagged, hold off unless head contact is literally unavoidable (<= 16 studs)!
+	if OPT.bailoutAllowKick then
+		local imminentReason = nil
+		if worstGap <= 16 then
+			imminentReason = "contact_gap"
+		elseif not alreadyInCombat then
+			if worstGap <= OPT.bailoutKickGap and worstClosing > 15 and safeRays <= 1 then
+				imminentReason = "kick_gap_trapped"
+			elseif realNeck <= 14 and worstGap <= 34 and worstClosing > 10 then
+				imminentReason = "real_neck_bite"
+			elseif ST.bailoutInProgress and ((realTail <= 18 and worstClosing > 18) or (worstGap <= (OPT.bailoutKickGap + 4) and worstClosing > 15)) then
+				imminentReason = "pre_tail_bite_during_hop"
+			end
+		end
+
+		if imminentReason then
+			local valTxt = ST.lastKnownMyExact and F.formatShort(ST.lastKnownMyExact) or ("sz " .. F.round1(myStableSz))
+			local detail = ("%s (gap=%.0f, tail=%.0f, spd=%.0f, safe=%d, %s)"):format(
+				imminentReason, worstGap, realTail < 900 and realTail or -1, worstSpd, safeRays, valTxt
+			)
+			if OPT.bailoutDryRun then
+				if (now - ST.lastDryRunLogT) >= 1.5 then
+					ST.lastDryRunLogT = now
+					F.logRoundEvent("bailout_dryrun", { stage = 2, reason = imminentReason, gap = F.round1(worstGap), tailGap = F.round1(realTail), spd = F.round1(worstSpd), safe = safeRays })
+					F.N("Bailout DRY-RUN (Stage 2)", "WOULD KICK: " .. detail)
+				end
+				return false
+			end
+			F.hardDisconnectNow(detail)
+			return true
+		end
+	end
 
 	if ST.bailoutInProgress then
-		-- If teleport has been stuck > 4.5s while killer is still physically dangerous (< 50 studs), hard disconnect
-		if (now - ST.bailoutStartedT) > 4.5 and worstGap < 50 then
+		-- If teleport has been stuck > 4.5s while killer is still physically dangerous (< 50 studs) and allowed to kick
+		if OPT.bailoutAllowKick and (not alreadyInCombat) and (now - ST.bailoutStartedT) > 4.5 and worstGap < 50 then
 			F.hardDisconnectNow(("teleport_timeout (gap=%.0f)"):format(worstGap))
 		end
 		return true
 	end
 
-	-- STAGE 1 (OUT OF OPTIONS -> INSTANT PRE-CACHED SERVER HOP):
-	-- Requires BOTH real physical proximity AND >= 0.22s of sustained 0 safe rays (immune to 1-frame Dash/lag spikes!)
-	local zeroSafeDur = ST.emergencyZeroSafeStartT > 0 and (now - ST.emergencyZeroSafeStartT) or 0
+	-- If already combat-tagged, do NOT start a fresh hop (leaving while combat-tagged guarantees snake loss; keep evading until combat expires!)
+	if alreadyInCombat then
+		return false
+	end
+
+	-- STAGE 1 (EARLY PRE-COMBAT SERVER HOP — GIVES ROBLOX 1.5-2.5s TO TELEPORT *BEFORE* TAIL IS TOUCHED!):
+	local sustained2xPreCombat = fasterKiller and (fastDur >= 0.25) and (worstGap <= 125 or realTail <= 76)
+	local tailPreCombat = (realTail <= OPT.bailoutTailGap and worstClosing > 18 and worstGap <= 125)
+		or (realTail <= 32 and worstClosing > 8 and worstGap <= 105)
+	local relentlessChaseHop = (chaseDur >= 6.0) and (worstGap <= 130)
 	local trappedZeroSafe = (evadeTag == "EMERGENCY")
 		and (safeRays == 0)
 		and (worstGap <= OPT.bailoutHopGap)
 		and (worstClosing > 18)
-		and (zeroSafeDur >= 0.22)
+		and (zeroSafeDur >= 0.20)
+	local corneredFatal = (worstGap <= OPT.bailoutKickGap + 14) and (worstClosing > 18) and (safeRays <= 1)
 
-	local outrunBy2x = fasterKiller
-		and (worstGap <= OPT.bailoutHopGap + 12)
-		and (worstEffGap <= 15)
-		and (safeRays == 0)
-		and (zeroSafeDur >= 0.22)
-
-	local corneredFatal = (worstGap <= OPT.bailoutKickGap + 12) and (worstClosing > 18) and (safeRays <= 1)
-
-	if trappedZeroSafe or outrunBy2x or corneredFatal then
-		local reason = outrunBy2x and "outrun_by_2x_killer"
-			or (trappedZeroSafe and "zero_safe_rays_trapped" or "critical_gap_bailout")
+	if sustained2xPreCombat or tailPreCombat or relentlessChaseHop or trappedZeroSafe or corneredFatal then
+		local reason = sustained2xPreCombat and "sustained_2x_precombat"
+			or (tailPreCombat and "tail_bite_precombat"
+			or (relentlessChaseHop and "relentless_pursuer_hop"
+			or (trappedZeroSafe and "zero_safe_rays_trapped" or "critical_gap_bailout")))
 		if OPT.bailoutDryRun then
 			if (now - ST.lastDryRunLogT) >= 1.5 then
 				ST.lastDryRunLogT = now
-				F.logRoundEvent("bailout_dryrun", { stage = 1, reason = reason, gap = F.round1(worstGap), rNeck = F.round1(realNeck), spd = F.round1(worstSpd), safe = safeRays, zDur = F.round2(zeroSafeDur) })
-				F.N("Bailout DRY-RUN (Stage 1)", ("WOULD HOP: %s (gap=%.0f, safe=%d)"):format(reason, worstGap, safeRays))
+				F.logRoundEvent("bailout_dryrun", { stage = 1, reason = reason, gap = F.round1(worstGap), tailGap = F.round1(realTail), spd = F.round1(worstSpd), safe = safeRays, fDur = F.round2(fastDur), cDur = F.round1(chaseDur) })
+				F.N("Bailout DRY-RUN (Stage 1)", ("WOULD HOP: %s (gap=%.0f, tail=%.0f)"):format(reason, worstGap, realTail < 900 and realTail or -1))
 			end
 			return false
 		end
-		F.executeServerHopOrDisconnect(reason, false, true)
+		F.executeServerHopOrDisconnect(reason, false, OPT.bailoutAllowKick)
 		return true
 	end
 
@@ -2555,6 +2609,462 @@ function F.claimGifts()
 	return claimed
 end
 
+
+-- 1B. AUTO-CLAIM QUESTS (Daily / Weekly / Achievements + Completion Rewards — Strictly Robux-safe!)
+function F.findQuestsHudButton()
+	local bestBtn, badgeCount = nil, 0
+	pcall(function()
+		for _, d in ipairs(MS:GetDescendants()) do
+			if d:IsA("GuiButton") and F.isGuiTrulyVisible(d) then
+				local dn = d.Name:lower()
+				local _, low = F.collectGuiTextLower(d)
+				if dn:find("quest") or low == "quests" or low:find("^quests") or low:find("quests%s*|%s*%d+") then
+					local cnt = 0
+					local badge = d:FindFirstChild("Badge")
+					local cLbl = badge and (badge:FindFirstChild("Count") or badge:FindFirstChildWhichIsA("TextLabel"))
+					if cLbl and F.isGuiTrulyVisible(cLbl) then
+						cnt = tonumber((cLbl.Text or ""):match("%d+")) or 0
+					else
+						for _, sub in ipairs(d:GetDescendants()) do
+							if sub:IsA("TextLabel") and F.isGuiTrulyVisible(sub) then
+								local n = tonumber((sub.Text or ""):match("^%s*(%d+)%s*$"))
+								if n and n > cnt then
+									cnt = n
+								end
+							end
+						end
+					end
+					bestBtn = d
+					badgeCount = cnt
+					break
+				end
+			end
+		end
+	end)
+	return bestBtn, badgeCount
+end
+
+function F.findQuestsScreen()
+	for _, ch in ipairs(MS:GetChildren()) do
+		if ch.Name:lower():find("quest") then
+			return ch
+		end
+	end
+	for _, d in ipairs(MS:GetDescendants()) do
+		if d:IsA("TextLabel") and type(d.Text) == "string" then
+			local low = d.Text:lower()
+			if low == "daily quests" or low == "weekly quests" or low == "daily completion reward" then
+				local p = d.Parent
+				while p and p.Parent and p.Parent ~= MS do
+					p = p.Parent
+				end
+				if p then
+					return p
+				end
+			end
+		end
+	end
+	return nil
+end
+
+function F.claimVisibleQuestButtonsIn(root, requireVisible)
+	if not root then
+		return 0
+	end
+	local claimed = 0
+	local fired = {}
+	for pass = 1, 2 do
+		local passHits = 0
+		pcall(function()
+			for _, d in ipairs(root:GetDescendants()) do
+				if d:IsA("GuiButton") and not fired[d] then
+					if (not requireVisible) or F.isGuiTrulyVisible(d) then
+						local _, low = F.collectGuiTextLower(d)
+						local dn = d.Name:lower()
+						local isClaimText = (low == "claim") or (low:find("^claim%s*$") ~= nil) or (low:find("claim") and not low:find("claimed"))
+						local isDone = low:find("done") or low:find("claimed") or low:find("locked") or low:find("progress")
+						if (isClaimText or dn:find("claim")) and (not isDone) and (not F.hasRobuxIndicator(d, low)) then
+							fired[d] = true
+							if F.fireGuiButton(d) then
+								claimed = claimed + 1
+								passHits = passHits + 1
+								ST.questsClaimedCount = ST.questsClaimedCount + 1
+								task.wait(0.24)
+							end
+						end
+					end
+				end
+			end
+		end)
+		if passHits == 0 then
+			break
+		end
+		task.wait(0.22) -- Allow newly unlocked Daily/Weekly Completion Reward button to appear!
+	end
+	return claimed
+end
+
+function F.claimQuests(forceOpen)
+	if ST.questClaimBusy or ST.perkPickerBusy then
+		return 0
+	end
+	if (not forceOpen) and ST.isFleeingState then
+		return 0
+	end
+
+	ST.questClaimBusy = true
+	local totalClaimed = 0
+
+	-- Step A: Try silent background claim first if QuestScreen already has mounted Claim buttons
+	local qs = F.findQuestsScreen()
+	if qs then
+		totalClaimed = totalClaimed + F.claimVisibleQuestButtonsIn(qs, false)
+	end
+
+	-- Step B: If the left HUD Quests button still shows a red badge > 0 (or manual button tapped), open Quests -> sweep Daily / Weekly / Achievements -> close X!
+	local hudBtn, badgeCount = F.findQuestsHudButton()
+	if hudBtn and (badgeCount > 0 or forceOpen) and (not ST.isFleeingState or forceOpen) then
+		local wasOpen = qs and F.isGuiTrulyVisible(qs)
+		if not wasOpen then
+			F.fireGuiButton(hudBtn)
+			task.wait(0.30)
+			qs = F.findQuestsScreen()
+		end
+
+		if qs then
+			-- Claim immediately on current tab
+			totalClaimed = totalClaimed + F.claimVisibleQuestButtonsIn(qs, true)
+
+			-- Sweep Daily, Weekly, and Achievements tabs!
+			local tabBtns = {}
+			pcall(function()
+				for _, d in ipairs(qs:GetDescendants()) do
+					if d:IsA("GuiButton") and F.isGuiTrulyVisible(d) then
+						local _, low = F.collectGuiTextLower(d)
+						if low:find("daily") or low:find("weekly") or low:find("achievement") then
+							if not low:find("completion") and not low:find("claim") and not F.hasRobuxIndicator(d, low) then
+								tabBtns[#tabBtns + 1] = d
+							end
+						end
+					end
+				end
+			end)
+
+			for _, tb in ipairs(tabBtns) do
+				if ST.isFleeingState and not forceOpen then
+					break
+				end
+				F.fireGuiButton(tb)
+				task.wait(0.22)
+				totalClaimed = totalClaimed + F.claimVisibleQuestButtonsIn(qs, true)
+			end
+
+			-- Close the Quests window cleanly via its red X button if we opened it
+			if not wasOpen then
+				local closeBtn = nil
+				pcall(function()
+					for _, d in ipairs(qs:GetDescendants()) do
+						if d:IsA("GuiButton") and F.isGuiTrulyVisible(d) then
+							local dn = d.Name:lower()
+							local _, low = F.collectGuiTextLower(d)
+							if dn:find("close") or dn == "x" or low == "x" or low == "close" then
+								closeBtn = d
+								break
+							end
+						end
+					end
+				end)
+				if closeBtn then
+					F.fireGuiButton(closeBtn)
+				elseif hudBtn then
+					F.fireGuiButton(hudBtn)
+				end
+			end
+		end
+	end
+
+	if totalClaimed > 0 then
+		F.logRoundEvent("quests_claimed", { count = totalClaimed })
+		F.N("Quests", ("Auto-claimed %d quest reward%s!"):format(totalClaimed, totalClaimed == 1 and "" or "s"))
+	end
+	ST.questClaimBusy = false
+	return totalClaimed
+end
+
+-- =========================================================
+-- OVERNIGHT AFK: ROBUX-SAFE POPUP DISMISSER & AUTO-WALK TO PLAY PORTAL (v24.0)
+-- Handles "You left in combat" [Close], death screen [Play Again], and walking into the Play (Up to 60) portal!
+-- =========================================================
+function F.dismissBlockingLobbyPopups()
+	local now = os.clock()
+	if (now - ST.lastPopupDismissT) < 0.85 then
+		return false
+	end
+	local clicked = false
+	pcall(function()
+		-- Look for blocking modal alerts like "You left in combat", "Your ... snake was lost", "cut your head", etc.
+		local hasBlockingModal = false
+		for _, d in ipairs(MS:GetDescendants()) do
+			if d:IsA("TextLabel") and d.Visible and F.isGuiTrulyVisible(d) then
+				local low = (d.Text or ""):lower()
+				if low:find("left in combat") or low:find("snake was lost") or low:find("cut your head") or low:find("you died") or low:find("get it back") then
+					hasBlockingModal = true
+					break
+				end
+			end
+		end
+		if not hasBlockingModal then
+			return
+		end
+
+		-- Click ONLY the safe blue "Close" / "Play Again" / "Lobby" / "Continue" button (STRICTLY NEVER Revive / Robux!)
+		for _, d in ipairs(MS:GetDescendants()) do
+			if d:IsA("GuiButton") and F.isGuiTrulyVisible(d) and d.AbsoluteSize.X >= 50 and d.AbsoluteSize.Y >= 24 then
+				local _, low = F.collectGuiTextLower(d)
+				local dn = d.Name:lower()
+				if not F.hasRobuxIndicator(d, low) and not low:find("revive") and not low:find("2x") and not low:find("double") then
+					if low == "close" or low == "play again" or low == "respawn" or low == "continue" or low == "ok" or dn == "closebutton" then
+						ST.lastPopupDismissT = now
+						if F.fireGuiButton(d) then
+							clicked = true
+							F.logUserAction("auto_dismiss_popup", { button = low ~= "" and low or d.Name })
+							F.N("AFK Auto-Resume", "Dismissed popup (" .. (low ~= "" and low or d.Name) .. ")")
+							break
+						end
+					end
+				end
+			end
+		end
+	end)
+	return clicked
+end
+
+function F.getLobbyActor()
+	-- 1. Check CameraSubject first (in Merge.io's lobby, CameraSubject is the player's lobby cube or Character Humanoid!)
+	local subj = Cam and Cam.CameraSubject or nil
+	local char = LP.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid") or nil
+	local hrp = char and (char:FindFirstChild("HumanoidRootPart") or char.PrimaryPart) or nil
+
+	if subj and subj:IsA("BasePart") and subj.Parent then
+		return subj, subj.Position, hum
+	end
+	if subj and subj:IsA("Humanoid") then
+		local root = subj.RootPart or hrp
+		if root then
+			return root, root.Position, subj
+		end
+	end
+	if hrp then
+		return hrp, hrp.Position, hum
+	end
+	if type(genv.MERGE_STATE) == "table" and type(genv.MERGE_STATE.x) == "number" and type(genv.MERGE_STATE.z) == "number" then
+		return nil, Vector3.new(genv.MERGE_STATE.x, 0, genv.MERGE_STATE.z), hum
+	end
+	return nil, nil, hum
+end
+
+local PORTAL_EXCLUDE_WORDS = {
+	"grinch", "boss", "event", "skin", "shop", "store", "upgrade", "gift",
+	"vip", "robux", "wheel", "spin", "fountain", "leaderboard", "top ", "coming soon",
+}
+
+function F.findPlayPortalTarget(actorPos)
+	local now = os.clock()
+	if ST.lobbyPortalCache.pos and (now - ST.lobbyPortalCache.t) < 1.2 then
+		if (not ST.lobbyPortalCache.part) or ST.lobbyPortalCache.part.Parent then
+			return ST.lobbyPortalCache.pos, ST.lobbyPortalCache.part, ST.lobbyPortalCache.label
+		end
+	end
+	ST.lobbyPortalCache.t = now
+
+	local bestPos, bestPart, bestLabel, bestScore = nil, nil, nil, -1e9
+	local myY = actorPos and actorPos.Y or 0
+
+	pcall(function()
+		-- 1. Primary: Look for the "Play" / "Up to 60" sign above the main Play portal (strictly excluding Grinch Boss!)
+		for _, desc in ipairs(workspace:GetDescendants()) do
+			if desc:IsA("BillboardGui") or desc:IsA("SurfaceGui") then
+				if desc.Enabled ~= false then
+					local raw, low = F.collectGuiTextLower(desc)
+					if low ~= "" and not F.strMatchesAny(low, PORTAL_EXCLUDE_WORDS) then
+						local isUpTo = low:find("up to %d+") ~= nil
+						local isPlaySign = (low == "play") or (low:find("^play%s*|") ~= nil) or (low:find("|%s*play$") ~= nil) or (low:find("play") and isUpTo)
+						if isUpTo or isPlaySign then
+							local adornee = desc.Adornee
+							local host = (adornee and adornee:IsA("BasePart")) and adornee or desc:FindFirstAncestorWhichIsA("BasePart")
+							local hostModel = host and host:FindFirstAncestorWhichIsA("Model") or desc:FindFirstAncestorWhichIsA("Model")
+							local hostNameLow = ((host and host.Name or "") .. " " .. (hostModel and hostModel.Name or "")):lower()
+							if host and not F.strMatchesAny(hostNameLow, PORTAL_EXCLUDE_WORDS) then
+								-- Also check sibling labels in the same model so "Grinch Boss" / "PLAY" is 100% excluded!
+								local modelTxtLow = ""
+								if hostModel and hostModel ~= workspace then
+									_, modelTxtLow = F.collectGuiTextLower(hostModel)
+								end
+								if not F.strMatchesAny(modelTxtLow, PORTAL_EXCLUDE_WORDS) then
+									local hp = host.Position
+									local d = actorPos and F.flat(hp - actorPos).Magnitude or 0
+									if d < 320 and (not actorPos or math.abs(hp.Y - myY) < 60) then
+										local sc = (isUpTo and 300 or 180) - d * 0.5
+										if sc > bestScore then
+											bestScore = sc
+											bestPos = hp
+											bestPart = host
+											bestLabel = raw:sub(1, 32)
+										end
+									end
+								end
+							end
+						end
+					end
+				end
+			end
+		end
+
+		-- 2. Fallback: Named PlayPortal / ArenaPortal / MainPortal model or part
+		if not bestPos then
+			for _, obj in ipairs(workspace:GetDescendants()) do
+				if obj:IsA("BasePart") or obj:IsA("Model") then
+					local nLow = obj.Name:lower()
+					if (nLow:find("playportal") or nLow:find("arenaportal") or nLow:find("mainportal") or nLow == "play" or (nLow:find("portal") and not F.strMatchesAny(nLow, PORTAL_EXCLUDE_WORDS))) then
+						local p, part = nil, nil
+						if obj:IsA("BasePart") then
+							p, part = obj.Position, obj
+						else
+							part = obj.PrimaryPart or obj:FindFirstChildWhichIsA("BasePart", true)
+							p = part and part.Position or nil
+						end
+						if p and actorPos then
+							local d = F.flat(p - actorPos).Magnitude
+							if d > 4 and d < 280 and math.abs(p.Y - myY) < 40 then
+								local sc = 110 - d * 0.5
+								if sc > bestScore then
+									bestScore = sc
+									bestPos = p
+									bestPart = part
+									bestLabel = obj.Name
+								end
+							end
+						end
+					end
+				end
+			end
+		end
+
+		-- 3. Refine aim point to the portal's floor pad / arch center directly below the floating "Play" sign!
+		if bestPos and bestPart then
+			local model = bestPart:FindFirstAncestorWhichIsA("Model")
+			if model and model ~= workspace then
+				local bestPad, bestPadD = nil, 1e9
+				for _, p in ipairs(model:GetDescendants()) do
+					if p:IsA("BasePart") then
+						local horiz = math.sqrt((p.Position.X - bestPos.X) ^ 2 + (p.Position.Z - bestPos.Z) ^ 2)
+						local dy = actorPos and math.abs(p.Position.Y - myY) or 0
+						if horiz <= 22 and dy < 16 and (p.CanTouch or p.Name:lower():find("pad") or p.Name:lower():find("touch") or p.Name:lower():find("enter") or p.Name:lower():find("portal")) then
+							if dy < bestPadD then
+								bestPadD = dy
+								bestPad = p
+							end
+						end
+					end
+				end
+				if bestPad then
+					bestPart = bestPad
+					bestPos = bestPad.Position
+				end
+			end
+		end
+	end)
+
+	ST.lobbyPortalCache.pos = bestPos
+	ST.lobbyPortalCache.part = bestPart
+	ST.lobbyPortalCache.label = bestLabel
+	return bestPos, bestPart, bestLabel
+end
+
+function F.stepLobbyAutoEnter()
+	if not OPT.autoEnterPortal or not OPT.godFarm then
+		if ST.steerLock then
+			ST.steerLock = false
+			pcall(Ctl.force, nil)
+		end
+		ST.lobbyStatus = "Lobby: waiting (auto-portal OFF)"
+		ST.lobbyNearPortalSince = 0
+		return
+	end
+
+	-- 1. Dismiss any blocking non-Robux popup first (e.g., "You left in combat" -> Close)
+	if F.dismissBlockingLobbyPopups() then
+		ST.lobbyStatus = "Lobby: dismissed popup"
+		return
+	end
+
+	-- 2. Locate our lobby cube/character & the main Play (Up to 60) portal
+	local actorPart, actorPos, hum = F.getLobbyActor()
+	if not actorPos then
+		ST.lobbyStatus = "Lobby: waiting for spawn..."
+		return
+	end
+
+	local portalPos, portalPart, portalLbl = F.findPlayPortalTarget(actorPos)
+	if not portalPos then
+		ST.lobbyStatus = "Lobby: scanning for Play portal..."
+		ST.lobbyNearPortalSince = 0
+		return
+	end
+
+	local dx, dz = portalPos.X - actorPos.X, portalPos.Z - actorPos.Z
+	local dist = math.sqrt(dx * dx + dz * dz)
+	local now = os.clock()
+
+	-- Aim slightly *through* the portal arch (+6 studs past center) so we never stop 1 stud short of the touch trigger!
+	local ux, uz
+	if dist > 0.5 then
+		ux, uz = dx / dist, dz / dist
+	else
+		ux, uz = 0, -1
+	end
+
+	-- Gentle sway if we've been right at the portal for > 2.5s without triggering yet
+	if dist <= 18 then
+		if ST.lobbyNearPortalSince == 0 then
+			ST.lobbyNearPortalSince = now
+		end
+		local stuckSec = now - ST.lobbyNearPortalSince
+		if stuckSec > 2.2 then
+			local sway = math.sin(now * 4.5) * 0.65
+			local sx = ux - uz * sway
+			local sz = uz + ux * sway
+			local sm = math.sqrt(sx * sx + sz * sz)
+			if sm > 0.01 then
+				ux, uz = sx / sm, sz / sm
+			end
+		end
+		-- Optional touch trigger assist if standing right inside portal > 3.5s
+		if stuckSec > 3.5 and actorPart and portalPart and type(firetouchinterest) == "function" then
+			pcall(firetouchinterest, actorPart, portalPart, 0)
+			pcall(firetouchinterest, actorPart, portalPart, 1)
+		end
+	else
+		ST.lobbyNearPortalSince = 0
+	end
+
+	local dir = Vector3.new(ux, 0, uz)
+	local goalPos = Vector3.new(portalPos.X + ux * 6, actorPos.Y, portalPos.Z + uz * 6)
+
+	-- Drive via BOTH ControlsController AND Humanoid so it works seamlessly with Merge.io's lobby controller!
+	ST.steerLock = true
+	pcall(Ctl.force, dir)
+	if hum and hum.Parent then
+		pcall(function()
+			hum:MoveTo(goalPos)
+		end)
+	end
+
+	ST.lobbyStatus = ("Lobby -> Play Portal [%s] (d=%d)"):format(tostring(portalLbl or "Play"), math.floor(dist))
+	ST.targetDebugText = ST.lobbyStatus
+end
+
 -- 2. FREE WHEEL AUTO-SPINNER (Strictly checks free spins > 0 & avoids +1/+10 Robux Spin buttons!)
 function F.findWheelScreen()
 	for _, ch in ipairs(MS:GetChildren()) do
@@ -2720,9 +3230,11 @@ local PERK_PRIORITY_RULES = {
 
 function F.scorePerkCard(rawText)
 	local low = (rawText or ""):lower()
+	-- Strip "replaces <perk>" text before matching PERK_PRIORITY_RULES so Shockwave ("Replaces Dash") NEVER matches "dash" for 104 pts!
+	local matchLow = low:gsub("replaces%s+[%w%s]+", "")
 	local best = 40
 	for _, rule in ipairs(PERK_PRIORITY_RULES) do
-		if F.strMatchesAny(low, rule.patterns) then
+		if F.strMatchesAny(matchLow, rule.patterns) then
 			if rule.score > best then
 				best = rule.score
 			end
@@ -2740,10 +3252,11 @@ function F.scorePerkCard(rawText)
 	elseif low:find("legendary") or low:find("epic") then
 		best = best + 6
 	end
-	-- Penalty for replacing Dash with weaker gimmick perks like Decoy!
-	if low:find("replaces dash") and (low:find("decoy") or low:find("fake")) then
-		best = best - 55
-	elseif low:find("decoy") or low:find("fake you") then
+	-- Protect Dash! Never replace Dash with Shockwave / Decoy / weaker active gimmicks!
+	if low:find("replaces dash") and not (matchLow:find("double dash") or matchLow:find("triple dash") or matchLow:find("blink") or matchLow:find("warp")) then
+		best = best - 45
+	end
+	if matchLow:find("decoy") or matchLow:find("fake you") then
 		best = best - 35
 	end
 	return best
@@ -2969,8 +3482,9 @@ function F.tryUseActivePerk(me, myStableSz, activeMode, dir, targetDist, now)
 			end
 		end
 	elseif isAoEPerk then
-		-- Close-range AoE perks (like Shockwave) should ONLY fire when an enemy is right next to us!
-		if (activeMode == "EMERGENCY" or activeMode == "JUKE-2X" or activeMode == "PINCER-EVADE" or activeMode == "RING-EVADE") then
+		-- Shockwave only knocks cubes off SMALLER snakes; NEVER fire it while fleeing bigger snakes (risks triggering combat tag!)
+		local isShockwave = pNameLow:find("shockwave") ~= nil
+		if (not isShockwave) and (activeMode == "EMERGENCY" or activeMode == "JUKE-2X" or activeMode == "PINCER-EVADE" or activeMode == "RING-EVADE") then
 			if ST.lastRealNeckGap <= 55 then
 				shouldFire = true
 				dashReason = "close_aoe_escape"
@@ -3786,6 +4300,7 @@ function F.recordRoundTick(me, myStableSz, modeName, wantBoost, escDir, target, 
 			localWall = arena and F.round1(arena.minLocalWall) or -1,
 			neckGap = ST.lastNeckGap < 900 and F.round1(ST.lastNeckGap) or nil,
 		realNeckGap = ST.lastRealNeckGap < 900 and F.round1(ST.lastRealNeckGap) or nil,
+			tailGap = ST.lastRealTailGap < 900 and F.round1(ST.lastRealTailGap) or nil,
 			safeRays = C.lastRolloutDiag.safe,
 			thSz = nearestTh and F.round2(nearestTh.sz) or nil,
 			thSpd = nearestTh and F.round1(nearestTh.spd) or nil,
@@ -3887,6 +4402,7 @@ function F.recordRoundTick(me, myStableSz, modeName, wantBoost, escDir, target, 
 		tLbl = ST.currentTargetLabel ~= "" and ST.currentTargetLabel:sub(1, 24) or nil,
 		tDist = targetDist and F.round1(targetDist) or nil,
 		neckGap = ST.lastNeckGap < 900 and F.round1(ST.lastNeckGap) or nil,
+		tailGap = ST.lastRealTailGap < 900 and F.round1(ST.lastRealTailGap) or nil,
 		safeRays = (modeName == "EMERGENCY" or modeName == "JUKE-2X" or modeName == "PINCER-EVADE" or modeName == "RING-EVADE" or modeName == "JUKING") and C.lastRolloutDiag.safe or nil,
 		wallRays = (modeName == "EMERGENCY" or modeName == "JUKE-2X" or modeName == "PINCER-EVADE" or modeName == "RING-EVADE" or modeName == "JUKING") and C.lastRolloutDiag.wall or nil,
 		thRays = (modeName == "EMERGENCY" or modeName == "JUKE-2X" or modeName == "PINCER-EVADE" or modeName == "RING-EVADE" or modeName == "JUKING") and C.lastRolloutDiag.threat or nil,
@@ -4192,9 +4708,10 @@ end
 
 function F.getMyNeckSegments(me)
 	local neck = {}
+	local allTail = {}
 	local snakeModel = me and me.Parent
 	if not snakeModel then
-		return neck
+		return neck, allTail, 1
 	end
 	local others = {}
 	for _, p in ipairs(snakeModel:GetChildren()) do
@@ -4205,11 +4722,15 @@ function F.getMyNeckSegments(me)
 	table.sort(others, function(a, b)
 		return a.Size.X > b.Size.X
 	end)
-	for i = 1, math.min(2, #others) do
+	for i = 1, #others do
 		local p = others[i]
-		neck[#neck + 1] = { x = p.Position.X, z = p.Position.Z, half = p.Size.X * 0.5 }
+		local entry = { x = p.Position.X, z = p.Position.Z, half = p.Size.X * 0.5 }
+		allTail[#allTail + 1] = entry
+		if i <= 2 then
+			neck[#neck + 1] = entry
+		end
 	end
-	return neck
+	return neck, allTail, #others + 1
 end
 
 -- =========================================================
@@ -4233,7 +4754,7 @@ function F.analyzeSnakes(me, myStableSz)
 	local mySize = myStableSz or F.getStableSizeX(me, now)
 	local myHalf = mySize * 0.5
 	local myExact = F.getMyExactValue(me)
-	local myNeck = F.getMyNeckSegments(me)
+	local myNeck, myAllTail, mySegCount = F.getMyNeckSegments(me)
 
 	-- Scale flee radius proportionally when tiny (sz 4..10) so small snakes aren't paralyzed across 1/4 of the map!
 	local smallScale = math.clamp(0.58 + math.max(0, mySize - 4.0) * 0.07, 0.58, 1.0)
@@ -4256,6 +4777,7 @@ function F.analyzeSnakes(me, myStableSz)
 	local closestRealGap = 1e9
 	local minNeckGapSeen = 999
 	local minRealNeckGapSeen = 999
+	local minRealTailGapSeen = 999
 	local activeThreatCount = 0
 
 	for _, c in ipairs(v:GetChildren()) do
@@ -4401,7 +4923,7 @@ function F.analyzeSnakes(me, myStableSz)
 							end
 
 							local neckDanger = false
-							if gap <= hardMaxTriggerGap then
+							if gap <= hardMaxTriggerGap + 85 then
 								for _, ns in ipairs(myNeck) do
 									local ng1 = math.sqrt((ns.x - seg.x) ^ 2 + (ns.z - seg.z) ^ 2) - (ns.half + seg.half)
 									local ng2 = math.sqrt((ns.x - fx) ^ 2 + (ns.z - fz) ^ 2) - (ns.half + seg.half)
@@ -4412,8 +4934,18 @@ function F.analyzeSnakes(me, myStableSz)
 									if ng < minNeckGapSeen then
 										minNeckGapSeen = ng
 									end
-									if ng < (34 + myHalf * 0.6) then
+									if gap <= hardMaxTriggerGap and ng < (34 + myHalf * 0.6) then
 										neckDanger = true
+									end
+								end
+								-- Check real physical gap to ALL tail cubes (critical for Pre-Combat Bailout before tail is bitten!)
+								if gap < minRealTailGapSeen then
+									minRealTailGapSeen = gap
+								end
+								for _, ts in ipairs(myAllTail) do
+									local tg = math.sqrt((ts.x - seg.x) ^ 2 + (ts.z - seg.z) ^ 2) - (ts.half + seg.half)
+									if tg < minRealTailGapSeen then
+										minRealTailGapSeen = tg
 									end
 								end
 							end
@@ -4493,8 +5025,16 @@ function F.analyzeSnakes(me, myStableSz)
 		ST.jukeUntil = 0
 	end
 
+	-- Detect if a stronger snake just bit our tail (segment count dropped while a threat head was right on our tail -> Combat Tag active!)
+	if ST.prevMySegCount > 0 and mySegCount < ST.prevMySegCount and minRealTailGapSeen <= 26 then
+		ST.inCombatUntil = math.max(ST.inCombatUntil, now + 7.5)
+		F.logRoundEvent("combat_tag_detected", { prevSegs = ST.prevMySegCount, nowSegs = mySegCount, tailGap = F.round1(minRealTailGapSeen) })
+	end
+	ST.prevMySegCount = mySegCount
+
 	ST.lastNeckGap = minNeckGapSeen
 	ST.lastRealNeckGap = minRealNeckGapSeen
+	ST.lastRealTailGap = minRealTailGapSeen
 	return threatSnakes, threatHeads, preySnakes, ST.isFleeingState, closestRealGap, activeThreatCount
 end
 
@@ -6245,10 +6785,6 @@ end
 function F.stepSteer()
 	local me = F.myCube()
 	if not me then
-		if ST.steerLock then
-			ST.steerLock = false
-			Ctl.force(nil)
-		end
 		if OPT.autoLogRounds and ST.activeRound and not ST.pendingSave then
 			ST.pendingSave = true
 			task.spawn(function()
@@ -6263,8 +6799,14 @@ function F.stepSteer()
 		ST.isFleeingState = false
 		ST.lastFleeDir = nil
 		ST.orbitSign = 0
+		ST.fastPursuerStartT = 0
+		ST.relentlessChaseStartT = 0
+		ST.prevMySegCount = 0
+		-- Overnight AFK: automatically dismiss popups & walk through the Play portal!
+		F.stepLobbyAutoEnter()
 		return
 	end
+	ST.lobbyNearPortalSince = 0
 
 	local now = os.clock()
 	local mp = me.Position
@@ -6628,7 +7170,8 @@ task.spawn(function()
 end)
 
 m3:CreateToggle({
-	Name = "Smart auto play",
+	Name = "Smart auto play (ON by default for Overnight AFK)",
+	Default = true,
 	Callback = function(on)
 		OPT.godFarm = on
 		F.logUserAction("toggle_smart_auto_play", { enabled = on })
@@ -6642,6 +7185,14 @@ m3:CreateToggle({
 				F.setBoostState(false, os.clock())
 			end
 		end
+	end,
+})
+m3:CreateToggle({
+	Name = "Auto-enter Play portal & dismiss popups (Overnight AFK)",
+	Default = true,
+	Callback = function(on)
+		OPT.autoEnterPortal = on
+		F.logUserAction("toggle_auto_enter_portal", { enabled = on })
 	end,
 })
 m3:CreateToggle({
@@ -6830,10 +7381,20 @@ m4:CreateToggle({
 	end,
 })
 m4:CreateSlider({
-	Name = "Bailout Server-Hop gap (real studs, 0 safe rays >= 0.22s)",
-	Min = 30,
+	Name = "Pre-Combat Tail-Bite Hop gap (real studs from tail)",
+	Min = 26,
 	Max = 90,
-	Default = 56,
+	Default = 54,
+	Step = 2,
+	Callback = function(n)
+		OPT.bailoutTailGap = n
+	end,
+})
+m4:CreateSlider({
+	Name = "Bailout Server-Hop gap (real studs, 0 safe rays >= 0.20s)",
+	Min = 34,
+	Max = 100,
+	Default = 64,
 	Step = 2,
 	Callback = function(n)
 		OPT.bailoutHopGap = n
@@ -6847,6 +7408,14 @@ m4:CreateSlider({
 	Step = 2,
 	Callback = function(n)
 		OPT.bailoutKickGap = n
+	end,
+})
+m4:CreateToggle({
+	Name = "Allow LP:Kick fail-safe (turn OFF for 100% AFK hop-only)",
+	Default = true,
+	Callback = function(on)
+		OPT.bailoutAllowKick = on
+		F.logUserAction("toggle_bailout_allow_kick", { enabled = on })
 	end,
 })
 m4:CreateToggle({
@@ -7024,15 +7593,26 @@ do
 local Rew = ST.Window:CreateTab({ Name = "Rewards", Icon = "gift" })
 local r1 = Rew:CreateSection("Playtime Gifts & Free Wheel")
 
-local lblRew = r1:CreateLabel("Free Wheel Spins: ?")
+local lblRew = r1:CreateLabel("Wheel: ? | Quests claimed: 0")
 task.spawn(function()
 	while ST.alive and task.wait(2) do
 		pcall(function()
-			lblRew:SetText(("Free Wheel Spins: %d | Spun: %d"):format(F.getFreeWheelSpins(), ST.wheelSpinsUsed))
+			local _, qBadge = F.findQuestsHudButton()
+			lblRew:SetText(("Wheel: %d (spun %d) | Quests ready: %d (claimed %d)"):format(
+				F.getFreeWheelSpins(), ST.wheelSpinsUsed, qBadge, ST.questsClaimedCount
+			))
 		end)
 	end
 end)
 
+r1:CreateToggle({
+	Name = "Auto claim Quests (Daily / Weekly / Achievements — ON by default)",
+	Default = true,
+	Callback = function(on)
+		OPT.autoClaimQuests = on
+		F.logUserAction("toggle_auto_claim_quests", { enabled = on })
+	end,
+})
 r1:CreateToggle({
 	Name = "Auto claim playtime gifts + 1h Big Prize (ON by default)",
 	Default = true,
@@ -7045,6 +7625,13 @@ r1:CreateToggle({
 	Default = true,
 	Callback = function(on)
 		OPT.autoSpinWheel = on
+	end,
+})
+r1:CreateButton({
+	Name = "Claim quests now (Daily / Weekly / Achievements)",
+	Callback = function()
+		local n = F.claimQuests(true)
+		F.N("Quests", n > 0 and ("Claimed " .. n .. " quest rewards!") or "No claimable quests found right now")
 	end,
 })
 r1:CreateButton({
@@ -7065,7 +7652,17 @@ r1:CreateButton({
 	end,
 })
 
--- Always-on background loops for Playtime Gifts & Free Wheel
+-- Always-on background loops for Quests, Playtime Gifts & Free Wheel
+task.spawn(function()
+	task.wait(4)
+	while ST.alive do
+		if OPT.autoClaimQuests then
+			pcall(F.claimQuests, false)
+		end
+		task.wait(18)
+	end
+end)
+
 task.spawn(function()
 	task.wait(3)
 	while ST.alive do
@@ -7425,27 +8022,20 @@ logSec:CreateButton({
 })
 
 local s = Set:CreateSection("Misc")
-ST.idle = nil
-
-s:CreateToggle({
-	Name = "Anti AFK",
-	Callback = function(on, active)
-		if ST.idle then
-			ST.idle:Disconnect()
-			ST.idle = nil
-		end
-		if not on then
-			return
-		end
-		ST.idle = LP.Idled:Connect(function()
+ST.idle = LP.Idled:Connect(function()
+	if OPT.antiAfk then
+		pcall(function()
 			VirtualUser:CaptureController()
 			VirtualUser:ClickButton2(Vector2.new())
 		end)
-		while ST.alive and active() do
-			F.wait(function()
-				return ST.alive and active()
-			end, 30)
-		end
+	end
+end)
+
+s:CreateToggle({
+	Name = "Anti AFK (ON by default for Overnight AFK)",
+	Default = true,
+	Callback = function(on)
+		OPT.antiAfk = on
 	end,
 })
 
@@ -7459,38 +8049,21 @@ s:CreateToggle({
 })
 
 s:CreateButton({
-	Name = "Server Hop",
+	Name = "Server Hop (auto-reloads & enters portal)",
 	Callback = function()
-		local ok, res = pcall(function()
-			return HttpService:JSONDecode(
-				game:HttpGet(
-					("https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Desc&limit=100&excludeFullGames=true"):format(
-						game.PlaceId
-					)
-				)
-			)
-		end)
-		if not (ok and res and res.data) then
-			F.N("Server", "Could not fetch server list")
-			return
+		F.logUserAction("manual_settings_server_hop", {})
+		if #C.serverPool == 0 then
+			F.refreshServerPool(true)
 		end
-		local list = {}
-		for _, v in ipairs(res.data) do
-			if v.id ~= game.JobId and v.playing < v.maxPlayers then
-				list[#list + 1] = v
-			end
-		end
-		if #list == 0 then
-			F.N("Server", "No suitable server")
-			return
-		end
-		TeleportService:TeleportToPlaceInstance(game.PlaceId, list[math.random(#list)].id, LP)
+		F.executeServerHopOrDisconnect("manual_settings_hop", true, false)
 	end,
 })
 
 s:CreateButton({
-	Name = "Rejoin",
+	Name = "Rejoin (auto-reloads & enters portal)",
 	Callback = function()
+		F.saveHandoffState("manual_rejoin")
+		F.queueSelfOnTeleport()
 		TeleportService:TeleportToPlaceInstance(game.PlaceId, game.JobId, LP)
 	end,
 })
@@ -7578,15 +8151,21 @@ do
 	local handoff = F.consumeHandoffState()
 	if handoff then
 		if handoff.emergencyBailout ~= nil then OPT.emergencyBailout = handoff.emergencyBailout end
+		if handoff.bailoutAllowKick ~= nil then OPT.bailoutAllowKick = handoff.bailoutAllowKick end
 		if handoff.hopAwayFromGiants ~= nil then OPT.hopAwayFromGiants = handoff.hopAwayFromGiants end
 		if handoff.serverHunter ~= nil then OPT.serverHunter = handoff.serverHunter end
-		if handoff.godFarm then
-			OPT.godFarm = true
-			genv.MERGE_INF = true
+		if handoff.autoEnterPortal ~= nil then OPT.autoEnterPortal = handoff.autoEnterPortal end
+		if handoff.autoClaimQuests ~= nil then OPT.autoClaimQuests = handoff.autoClaimQuests end
+		if handoff.antiAfk ~= nil then OPT.antiAfk = handoff.antiAfk end
+		if handoff.godFarm ~= nil then
+			OPT.godFarm = handoff.godFarm
+			genv.MERGE_INF = OPT.godFarm
 		end
 		SN:Notify({
 			Title = "Merge.io v" .. CONFIG.SCRIPT_VERSION,
-			Content = ("Resumed after hop (%s) | AutoPlay=%s"):format(tostring(handoff.reason), tostring(OPT.godFarm)),
+			Content = ("Resumed (%s) | AutoPlay=%s | AutoPortal=%s"):format(
+				tostring(handoff.reason), tostring(OPT.godFarm), tostring(OPT.autoEnterPortal)
+			),
 			Duration = 4,
 		})
 	else
